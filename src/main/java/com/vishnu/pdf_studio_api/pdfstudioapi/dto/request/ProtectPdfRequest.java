@@ -8,7 +8,6 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.Setter;
 
-import java.util.List;
 import java.util.Set;
 
 @Getter
@@ -17,13 +16,15 @@ import java.util.Set;
 public class ProtectPdfRequest {
     private final String outFileName;
     @NotBlank(message = "ownerPassword is required") private final String ownerPassword;
-    @NotBlank(message = "userPassword is required") private final String userPassword;
+    // Optional: an empty user password lets anyone open the file while the owner password
+    // still enforces the permissions below.
+    private final String userPassword;
     private final Set<UserAccessPermission> userAccessPermissions;//empty means user has owner permission
 
     ProtectPdfRequest(String outFileName,String ownerPassword,String userPassword,Set<UserAccessPermission> userAccessPermissions){
         this.outFileName=outFileName;
         this.ownerPassword=ownerPassword;
-        this.userPassword=userPassword;
+        this.userPassword=userPassword!=null ? userPassword : "";
         this.userAccessPermissions=userAccessPermissions!=null ? userAccessPermissions : Set.of();
     }
 }
