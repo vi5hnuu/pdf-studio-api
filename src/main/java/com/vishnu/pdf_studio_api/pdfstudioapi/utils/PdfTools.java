@@ -143,8 +143,9 @@ public class PdfTools {
 
         for (int pNo = range == null ? 1 : range[0]; range != null && pNo <= range[1]; pNo++) {
             PDPage page = document.getPage(pNo);
-            float pageWidth = page.getMediaBox().getWidth();
-            float pageHeight = page.getMediaBox().getHeight();
+            PDRectangle visible = visibleBox(page);
+            float pageWidth = visible.getWidth();
+            float pageHeight = visible.getHeight();
 
             float textWidth = font.getStringWidth(text) / 1000f * fontSize;
             float textHeight = font.getFontDescriptor().getFontBoundingBox().getHeight() / 1000f * fontSize;
@@ -174,7 +175,7 @@ public class PdfTools {
                 Matrix matrix = new Matrix(
                     (float) Math.cos(radians), (float) Math.sin(radians),
                     -(float) Math.sin(radians), (float) Math.cos(radians),
-                    x, y
+                    x + visible.getLowerLeftX(), y + visible.getLowerLeftY()
                 );
                 cs.setTextMatrix(matrix);
                 cs.showText(text);
@@ -776,8 +777,9 @@ public class PdfTools {
             PDPage page = document.getPage(pNo);
 
 
-            float pageWidth = page.getMediaBox().getWidth();
-            float pageHeight = page.getMediaBox().getHeight();
+            PDRectangle visible = visibleBox(page);
+            float pageWidth = visible.getWidth();
+            float pageHeight = visible.getHeight();
 
             float xCoord = switch (hPos) {
                 case Position.START -> padding.getLeft() + defaultMargin;
@@ -795,7 +797,7 @@ public class PdfTools {
                 contentStream.beginText();
                 contentStream.setFont(font, size);
                 contentStream.setNonStrokingColor(fillColor.color());
-                contentStream.newLineAtOffset(xCoord, yCoord);
+                contentStream.newLineAtOffset(xCoord + visible.getLowerLeftX(), yCoord + visible.getLowerLeftY());
                 contentStream.showText(text);
                 contentStream.endText();
             }
@@ -941,7 +943,8 @@ public class PdfTools {
             if (pageKeep == null) pageKeep = keep;
 
             PDPage page = document.getPage(i);
-            PDRectangle mb = page.getMediaBox();
+            // The area the user saw: cropping a page that is already cropped narrows that view.
+            PDRectangle mb = visibleBox(page);
 
             PDRectangle box = pageKeep != null
                     ? cropBoxFrom(pageKeep, page, mb)
@@ -1030,8 +1033,9 @@ public class PdfTools {
 
         for (int pNo = Math.max(0, fromPage); pNo <= toPage && pNo < totalPages; pNo++) {
             PDPage page = document.getPage(pNo);
-            float pageWidth = page.getMediaBox().getWidth();
-            float pageHeight = page.getMediaBox().getHeight();
+            PDRectangle visible = visibleBox(page);
+            float pageWidth = visible.getWidth();
+            float pageHeight = visible.getHeight();
 
             String resolvedHeader = headerText != null ? resolveDsl(headerText, pNo + 1, totalPages) : null;
             String resolvedFooter = footerText != null ? resolveDsl(footerText, pNo + 1, totalPages) : null;
@@ -1045,7 +1049,7 @@ public class PdfTools {
                     float x = (pageWidth - textWidth) / 2f;
                     float y = pageHeight - topPadding - fontSize;
                     cs.beginText();
-                    cs.newLineAtOffset(x, y);
+                    cs.newLineAtOffset(x + visible.getLowerLeftX(), y + visible.getLowerLeftY());
                     cs.showText(resolvedHeader);
                     cs.endText();
                 }
@@ -1055,7 +1059,7 @@ public class PdfTools {
                     float x = (pageWidth - textWidth) / 2f;
                     float y = bottomPadding;
                     cs.beginText();
-                    cs.newLineAtOffset(x, y);
+                    cs.newLineAtOffset(x + visible.getLowerLeftX(), y + visible.getLowerLeftY());
                     cs.showText(resolvedFooter);
                     cs.endText();
                 }
@@ -1254,7 +1258,7 @@ public class PdfTools {
         if (placement == null) {
             // No box given: sit the image at its natural size in the page's top-left corner, which
             // is the closest image equivalent of an unpositioned PDF stamp.
-            PDRectangle mediaBox = page.getMediaBox();
+            PDRectangle mediaBox = visibleBox(page);
             cs.drawImage(artwork, mediaBox.getLowerLeftX(),
                     mediaBox.getUpperRightY() - artwork.getHeight(),
                     artwork.getWidth(), artwork.getHeight());
@@ -1275,16 +1279,19 @@ public class PdfTools {
      */
     private static Rectangle2D.Float resolveOn(PDPage page, Placement placement,
                                                float contentWidth, float contentHeight) {
-        PDRectangle mediaBox = page.getMediaBox();
+        PDRectangle mediaBox = visibleBox(page);
         boolean quarterTurned = Math.floorMod(page.getRotation() / 90, 2) == 1
                 && page.getRotation() % 90 == 0;
         float displayWidth = quarterTurned ? mediaBox.getHeight() : mediaBox.getWidth();
         float displayHeight = quarterTurned ? mediaBox.getWidth() : mediaBox.getHeight();
 
-        return placement
+        Rectangle2D.Float target = placement
                 .fitted(displayWidth, displayHeight, contentWidth, contentHeight)
                 .forPageRotation(page.getRotation())
                 .resolve(mediaBox.getWidth(), mediaBox.getHeight(), contentWidth, contentHeight);
+        target.x += mediaBox.getLowerLeftX();
+        target.y += mediaBox.getLowerLeftY();
+        return target;
     }
 
     /**
@@ -1384,7 +1391,7 @@ public class PdfTools {
             for (RedactRegion region : regions) {
                 if (region.getPage() < 0 || region.getPage() >= doc.getNumberOfPages()) continue;
                 PDPage page = doc.getPage(region.getPage());
-                PDRectangle mediaBox = page.getMediaBox();
+                PDRectangle mediaBox = visibleBox(page);
 
                 // A fractional box is resolved against the page it belongs to, so a document
                 // whose pages differ in size or rotation redacts correctly throughout. Point
@@ -1398,9 +1405,9 @@ public class PdfTools {
                     box.y += mediaBox.getLowerLeftY();
                 } else {
                     // Invert Y: PDFBox origin is bottom-left; client sends top-left origin
-                    float pdfY = mediaBox.getHeight() - region.getY() - region.getHeight();
+                    float pdfY = mediaBox.getUpperRightY() - region.getY() - region.getHeight();
                     box = new java.awt.geom.Rectangle2D.Float(
-                            region.getX(), pdfY, region.getWidth(), region.getHeight());
+                            mediaBox.getLowerLeftX() + region.getX(), pdfY, region.getWidth(), region.getHeight());
                 }
                 byPage.computeIfAbsent(region.getPage(), k -> new ArrayList<>()).add(box);
             }
@@ -3438,12 +3445,13 @@ public class PdfTools {
             }
         }
         // Keep it on the page: a caption pushed past any edge is simply lost.
-        float maxY = page.getMediaBox().getHeight() - size;
-        float maxX = Math.max(0, page.getMediaBox().getWidth() - textWidth);
+        PDRectangle visible = visibleBox(page);
+        float maxY = visible.getUpperRightY() - size;
+        float maxX = Math.max(visible.getLowerLeftX(), visible.getUpperRightX() - textWidth);
         if (y > maxY) y = maxY;
-        if (y < 0) y = 0;
+        if (y < visible.getLowerLeftY()) y = visible.getLowerLeftY();
         if (x > maxX) x = maxX;
-        if (x < 0) x = 0;
+        if (x < visible.getLowerLeftX()) x = visible.getLowerLeftX();
 
         try (PDPageContentStream cs = new PDPageContentStream(
                 doc, page, PDPageContentStream.AppendMode.APPEND, true, true)) {
@@ -3467,9 +3475,21 @@ public class PdfTools {
     }
 
     private static PDRectangle toRect(FormFieldSpec f, PDPage page) {
-        float ph = page.getMediaBox().getHeight();
-        float pdfY = ph - f.getY() - f.getHeight();
-        return new PDRectangle(f.getX(), pdfY, f.getWidth(), f.getHeight());
+        PDRectangle visible = visibleBox(page);
+        float pdfY = visible.getUpperRightY() - f.getY() - f.getHeight();
+        return new PDRectangle(visible.getLowerLeftX() + f.getX(), pdfY, f.getWidth(), f.getHeight());
+    }
+
+    /**
+     * The part of a page a reader shows, which is what every client positions against.
+     *
+     * <p>The app renders pages through their crop box and sends positions as fractions or points
+     * of that. Resolving them against the media box put boxes in the wrong place on any cropped
+     * page — including pages this API's own Crop tool produced — and a redaction box in the
+     * wrong place leaves the content it was meant to remove.
+     */
+    static PDRectangle visibleBox(PDPage page) {
+        return page.getCropBox();
     }
 
     // Positions a single-widget terminal field's widget on a page.

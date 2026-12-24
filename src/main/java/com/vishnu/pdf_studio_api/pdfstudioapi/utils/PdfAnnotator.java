@@ -263,7 +263,7 @@ public final class PdfAnnotator {
 
         float size = spec.getFontSize() == null
                 ? 12f
-                : Math.max(4f, spec.getFontSize() * page.getMediaBox().getHeight());
+                : Math.max(4f, spec.getFontSize() * page.getCropBox().getHeight());
 
         PDAnnotationFreeText text = new PDAnnotationFreeText();
         text.setRectangle(r);
@@ -294,13 +294,14 @@ public final class PdfAnnotator {
 
     // ── Geometry ─────────────────────────────────────────────────────────────────
     // Everything arrives as a fraction of the page with the origin top-left; PDF user space has
-    // its origin bottom-left. That flip happens here and nowhere else.
+    // its origin bottom-left. That flip happens here and nowhere else. The page is its crop box,
+    // which is what the app renders and draws on.
 
     private static float[] pointOf(List<Float> xy, PDPage page) {
-        PDRectangle box = page.getMediaBox();
+        PDRectangle box = page.getCropBox();
         return new float[]{
-                xy.get(0) * box.getWidth(),
-                box.getHeight() - xy.get(1) * box.getHeight()
+                box.getLowerLeftX() + xy.get(0) * box.getWidth(),
+                box.getUpperRightY() - xy.get(1) * box.getHeight()
         };
     }
 
@@ -316,19 +317,19 @@ public final class PdfAnnotator {
 
     private static PDRectangle rect(List<Float> r, PDPage page) {
         if (r == null || r.size() < 4) return null;
-        PDRectangle box = page.getMediaBox();
-        float x = r.get(0) * box.getWidth();
+        PDRectangle box = page.getCropBox();
+        float x = box.getLowerLeftX() + r.get(0) * box.getWidth();
         float w = r.get(2) * box.getWidth();
         float h = r.get(3) * box.getHeight();
         // The incoming y is the box's *top*; PDRectangle wants its bottom.
-        float y = box.getHeight() - (r.get(1) * box.getHeight()) - h;
+        float y = box.getUpperRightY() - (r.get(1) * box.getHeight()) - h;
         return new PDRectangle(x, y, w, h);
     }
 
     /** A stroke width given as a fraction of the page's shorter side, in points. */
     private static float strokeWidth(AnnotationSpec spec, PDPage page) {
         if (spec.getStrokeWidth() == null) return 2f;
-        PDRectangle box = page.getMediaBox();
+        PDRectangle box = page.getCropBox();
         return Math.max(0.5f, spec.getStrokeWidth() * Math.min(box.getWidth(), box.getHeight()));
     }
 
