@@ -108,7 +108,17 @@ class FillFlattenTest {
             date.setTooltip("Date of birth");
             FormFieldSpec button = field("pushbutton", "reset_all", 140);
             button.setAction("reset");
-            Files.write(pdf, PdfTools.createForm(pdf, List.of(date, button)));
+            FormFieldSpec a = field("number", "a", 180);
+            FormFieldSpec total = field("number", "total", 220);
+            FormFieldSpec.CalculationSpec sum = new FormFieldSpec.CalculationSpec();
+            sum.setFunction("SUM");
+            sum.setFields(List.of("a"));
+            total.setCalculation(sum);
+            FormFieldSpec.Condition when = new FormFieldSpec.Condition();
+            when.setParentField("a");
+            when.setOperator("isNotEmpty");
+            total.setCondition(when);
+            Files.write(pdf, PdfTools.createForm(pdf, List.of(date, button, a, total)));
 
             try (PDDocument doc = org.apache.pdfbox.Loader.loadPDF(pdf.toFile())) {
                 Map<String, Object> dob = PdfTools.getFormFields(doc).stream()
@@ -119,10 +129,14 @@ class FillFlattenTest {
                 assertEquals("Date of birth", dob.get("tooltip"));
                 assertEquals(0, dob.get("page"));
                 assertNotNull(dob.get("rect"));
+                Map<String, Object> totalField = PdfTools.getFormFields(doc).stream()
+                        .filter(m -> "total".equals(m.get("name"))).findFirst().orElseThrow();
+                assertEquals(Map.of("function", "SUM", "fields", List.of("a")), totalField.get("calculation"));
+                assertEquals("a", ((Map<?, ?>) totalField.get("condition")).get("parent"));
             }
 
             byte[] kept = assertDoesNotThrow(() -> PdfTools.fillFlatten(pdf,
-                    Map.of("dob", "01/02/2000", "reset_all", ""), false));
+                    Map.of("dob", "01/02/2000", "reset_all", "", "a", "2"), false));
             try (PDDocument out = org.apache.pdfbox.Loader.loadPDF(kept)) {
                 assertEquals("01/02/2000",
                         out.getDocumentCatalog().getAcroForm().getField("dob").getValueAsString(),
@@ -142,5 +156,32 @@ class FillFlattenTest {
         f.setWidth(160);
         f.setHeight(22);
         return f;
+    }
+
+    @Test
+    void aDrawnSignatureIsPlacedInItsField() throws Exception {
+        Path pdf = Files.createTempFile("fill-sign-", ".pdf");
+        try (PDDocument blank = new PDDocument()) {
+            blank.addPage(new PDPage());
+            blank.save(pdf.toFile());
+        }
+        try {
+            Files.write(pdf, PdfTools.createForm(pdf, List.of(field("signature", "sign_here", 100))));
+            java.awt.image.BufferedImage ink = new java.awt.image.BufferedImage(40, 20,
+                    java.awt.image.BufferedImage.TYPE_INT_ARGB);
+            java.io.ByteArrayOutputStream png = new java.io.ByteArrayOutputStream();
+            javax.imageio.ImageIO.write(ink, "png", png);
+            String b64 = java.util.Base64.getEncoder().encodeToString(png.toByteArray());
+
+            byte[] out = PdfTools.fillFlatten(pdf, Map.of(), Map.of("sign_here", b64), false);
+            try (PDDocument doc = Loader.loadPDF(out)) {
+                assertNotNull(doc.getDocumentCatalog().getAcroForm().getField("sign_here")
+                        .getWidgets().get(0).getAppearance().getNormalAppearance());
+            }
+            assertThrows(ApiException.class,
+                    () -> PdfTools.fillFlatten(pdf, Map.of(), Map.of("sign_here", "%%%"), true));
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
     }
 }

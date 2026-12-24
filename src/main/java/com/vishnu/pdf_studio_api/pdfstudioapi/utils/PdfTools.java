@@ -2345,6 +2345,7 @@ public class PdfTools {
             if (!calculationOrder.isEmpty()) acro.setCalcOrder(dependencyOrder(calculationOrder, specs));
 
             addInitialVisibilityScript(doc, specs);
+            recordConditions(acro, specs);
 
             if (!rejectedValues.isEmpty()) {
                 throw ApiException.badRequest("These fields would not accept the default value given: "
@@ -2815,6 +2816,28 @@ public class PdfTools {
         doc.getDocumentCatalog().setNames(names);
     }
 
+    /** Field-dictionary key holding a field's visibility condition as JSON. */
+    private static final COSName CONDITION_KEY = COSName.getPDFName("PDFCraftCondition");
+
+    /**
+     * Stores each condition on its field in a form readers ignore but get-form-fields returns,
+     * so a filling app can show and hide fields itself. Mobile readers do not run the scripts.
+     */
+    private static void recordConditions(PDAcroForm acro, List<FormFieldSpec> specs) throws IOException {
+        ObjectMapper json = new ObjectMapper();
+        for (FormFieldSpec child : specs) {
+            FormFieldSpec.Condition c = child.getCondition();
+            if (c == null || c.getParentField() == null || c.getParentField().isBlank()) continue;
+            PDField field = acro.getField(safeName(child.getName(), ""));
+            if (field == null) continue;
+            Map<String, String> rule = new LinkedHashMap<>();
+            rule.put("parent", c.getParentField().trim());
+            rule.put("operator", c.getOperator() == null ? "equals" : c.getOperator());
+            rule.put("value", c.getValue() == null ? "" : c.getValue());
+            field.getCOSObject().setString(CONDITION_KEY, json.writeValueAsString(rule));
+        }
+    }
+
     /** A JavaScript boolean testing [valueExpression] against the condition. */
     private static String conditionPredicate(String valueExpression, FormFieldSpec.Condition c) {
         String operator = c.getOperator() == null ? "equals" : c.getOperator();
@@ -3037,6 +3060,7 @@ public class PdfTools {
             if (field.isReadOnly()) m.put("read_only", true);
             try { m.put("value", field.getValueAsString()); } catch (Exception ignore) { m.put("value", ""); }
             describePlacement(doc, terminal, m);
+            describeRules(field, m);
             result.add(m);
         }
         return result;
@@ -3066,6 +3090,31 @@ public class PdfTools {
         if (keystroke.contains(PHONE_KEYSTROKE_MARK) || keystroke.contains("AFSpecial_Keystroke(2)")) return "phone";
         if (validate.contains("valid email address")) return "email";
         return fallback;
+    }
+
+    private static final java.util.regex.Pattern SIMPLE_CALCULATE = java.util.regex.Pattern
+            .compile("AFSimple_Calculate\\(\\s*\"(\\w+)\"\\s*,\\s*new Array\\(([^)]*)\\)");
+
+    /** The field's AFSimple_Calculate rule and recorded visibility condition, if any. */
+    @SuppressWarnings("unchecked")
+    private static void describeRules(PDField field, Map<String, Object> m) {
+        if (field instanceof PDTerminalField terminal && terminal.getActions() != null) {
+            java.util.regex.Matcher calc = SIMPLE_CALCULATE.matcher(scriptOf(terminal.getActions().getC()));
+            if (calc.find()) {
+                List<String> inputs = new ArrayList<>();
+                java.util.regex.Matcher name = java.util.regex.Pattern.compile("\"([^\"]*)\"").matcher(calc.group(2));
+                while (name.find()) inputs.add(name.group(1));
+                m.put("calculation", Map.of("function", calc.group(1), "fields", inputs));
+            }
+        }
+        String condition = field.getCOSObject().getString(CONDITION_KEY);
+        if (condition != null) {
+            try {
+                m.put("condition", new ObjectMapper().readValue(condition, Map.class));
+            } catch (IOException malformed) {
+                // Written by this API; anything unreadable is simply not reported.
+            }
+        }
     }
 
     private static String scriptOf(org.apache.pdfbox.pdmodel.interactive.action.PDAction action) {
@@ -3107,10 +3156,16 @@ public class PdfTools {
 
     /** Fills the given field values (by fully-qualified name), flattening the form if asked. */
     public static byte[] fillFlatten(Path pdfPath, Map<String, String> values) throws IOException {
-        return fillFlatten(pdfPath, values, true);
+        return fillFlatten(pdfPath, values, null, true);
     }
 
     public static byte[] fillFlatten(Path pdfPath, Map<String, String> values, boolean flatten)
+            throws IOException {
+        return fillFlatten(pdfPath, values, null, flatten);
+    }
+
+    public static byte[] fillFlatten(Path pdfPath, Map<String, String> values,
+                                     Map<String, String> signatures, boolean flatten)
             throws IOException {
         try (PDDocument doc = PdfDocuments.load(pdfPath);
              ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
@@ -3154,6 +3209,7 @@ public class PdfTools {
                     if (field.getWidgets().stream().anyMatch(w -> w.getAppearance() == null)) filled.add(field);
                 }
                 regenerateOrFail(form, filled);
+                drawSignatures(doc, form, signatures);
                 if (flatten) {
                     stripDataEntryStyling(form);
                     form.flatten();
@@ -3161,6 +3217,54 @@ public class PdfTools {
             }
             doc.save(baos, CompressParameters.NO_COMPRESSION);
             return baos.toByteArray();
+        }
+    }
+
+    /** Signature images are small drawings; anything far larger is not one. */
+    private static final int MAX_SIGNATURE_BYTES = 512 * 1024;
+
+    /**
+     * Draws each supplied PNG into its signature field's widget, scaled to fit and centred.
+     *
+     * <p>This is a visible signature, not a cryptographic one: it becomes the widget's
+     * appearance, so it shows while the form stays fillable and is baked in when flattened.
+     */
+    private static void drawSignatures(PDDocument doc, PDAcroForm form, Map<String, String> signatures)
+            throws IOException {
+        if (signatures == null) return;
+        for (Map.Entry<String, String> e : signatures.entrySet()) {
+            PDField field = form.getField(e.getKey());
+            if (!(field instanceof PDSignatureField) || e.getValue() == null || e.getValue().isBlank()) continue;
+            byte[] png;
+            try {
+                png = java.util.Base64.getDecoder().decode(e.getValue());
+            } catch (IllegalArgumentException notBase64) {
+                throw ApiException.badRequest("The signature for '" + e.getKey() + "' is not a valid image.");
+            }
+            if (png.length > MAX_SIGNATURE_BYTES) {
+                throw ApiException.badRequest("The signature for '" + e.getKey() + "' is too large.");
+            }
+            PDImageXObject image;
+            try {
+                image = PDImageXObject.createFromByteArray(doc, png, e.getKey());
+            } catch (IOException | IllegalArgumentException unreadable) {
+                throw ApiException.badRequest("The signature for '" + e.getKey() + "' is not a valid image.");
+            }
+            for (PDAnnotationWidget w : field.getWidgets()) {
+                PDRectangle r = w.getRectangle();
+                if (r == null) continue;
+                float scale = Math.min(r.getWidth() / image.getWidth(), r.getHeight() / image.getHeight());
+                float iw = image.getWidth() * scale, ih = image.getHeight() * scale;
+                PDAppearanceStream ap = new PDAppearanceStream(doc);
+                ap.setResources(new PDResources());
+                ap.setBBox(new PDRectangle(r.getWidth(), r.getHeight()));
+                try (PDPageContentStream cs = new PDPageContentStream(doc, ap)) {
+                    cs.drawImage(image, (r.getWidth() - iw) / 2f, (r.getHeight() - ih) / 2f, iw, ih);
+                }
+                PDAppearanceDictionary dict = new PDAppearanceDictionary();
+                dict.setNormalAppearance(ap);
+                w.setAppearance(dict);
+            }
         }
     }
 

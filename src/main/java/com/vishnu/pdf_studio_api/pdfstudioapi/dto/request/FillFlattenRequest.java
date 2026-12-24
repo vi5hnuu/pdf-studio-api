@@ -18,4 +18,6 @@ public class FillFlattenRequest {
     private Map<String, String> values;
     // False keeps the form fillable after filling; null or true flattens it, as before.
     private Boolean flatten;
+    // Signature field name -> base64 PNG drawn into that field.
+    private Map<String, String> signatures;
 }

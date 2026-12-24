@@ -710,10 +710,11 @@ public class PdfService {
 
     /** Fills the supplied field values, then flattens the form. */
     public ResponseEntity<Resource> fillFlatten(String outFileName, java.util.Map<String, String> values,
+                                                java.util.Map<String, String> signatures,
                                                 boolean flatten, MultipartFile file) {
         if (outFileName == null || outFileName.isBlank()) outFileName = flatten ? "filled-flattened" : "filled";
         try (TempFiles.Handle upload = TempFiles.of(file, ".pdf")) {
-            return pdfResponse(PdfTools.fillFlatten(upload.path(), values, flatten), outFileName);
+            return pdfResponse(PdfTools.fillFlatten(upload.path(), values, signatures, flatten), outFileName);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
