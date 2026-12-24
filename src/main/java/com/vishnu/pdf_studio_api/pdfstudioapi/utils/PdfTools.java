@@ -126,6 +126,17 @@ public class PdfTools {
      *
      * @return {@code [from, to]} inclusive, or {@code null} when the range covers no page
      */
+    /**
+     * [latin] when it can draw [text], otherwise the bundled Unicode face.
+     *
+     * <p>The Standard-14 fonts only encode WinAnsi, so Hindi text made PDFBox throw and the user
+     * got a raw "U+0917 is not available in font Helvetica" error — in Hindi the watermark's
+     * default text failed out of the box.
+     */
+    static PDFont fontForText(PDDocument doc, String text, PDFont latin) throws IOException {
+        return FormFonts.isLatin1(text) ? latin : FormFonts.loadForPageText(doc);
+    }
+
     static int[] clampRange(Integer fromPage, Integer toPage, int pageCount) {
         if (pageCount <= 0) return null;
         int from = fromPage == null ? 0 : Math.max(0, fromPage);
@@ -139,7 +150,7 @@ public class PdfTools {
         if (vPos == null) vPos = Position.CENTER;
         if (hPos == null) hPos = Position.CENTER;
 
-        PDFont font = new PDType1Font(Standard14Fonts.FontName.HELVETICA_BOLD);
+        PDFont font = fontForText(document, text, new PDType1Font(Standard14Fonts.FontName.HELVETICA_BOLD));
 
         for (int pNo = range == null ? 1 : range[0]; range != null && pNo <= range[1]; pNo++) {
             PDPage page = document.getPage(pNo);
@@ -1028,7 +1039,11 @@ public class PdfTools {
         if (fromPage == null) fromPage = 0;
         if (toPage == null) toPage = document.getNumberOfPages() - 1;
 
-        PDFont font = new PDType1Font(fontName);
+        PDFont latin = new PDType1Font(fontName);
+        // Loaded at most once, and only when the header or footer is not Latin.
+        PDFont headerFont = fontForText(document, headerText, latin);
+        PDFont footerFont = headerFont != latin && !FormFonts.isLatin1(footerText)
+                ? headerFont : fontForText(document, footerText, latin);
         int totalPages = document.getNumberOfPages();
 
         for (int pNo = Math.max(0, fromPage); pNo <= toPage && pNo < totalPages; pNo++) {
@@ -1042,10 +1057,10 @@ public class PdfTools {
 
             try (PDPageContentStream cs = new PDPageContentStream(document, page, PDPageContentStream.AppendMode.APPEND, true, true)) {
                 cs.setNonStrokingColor(color.color());
-                cs.setFont(font, fontSize);
 
                 if (resolvedHeader != null && !resolvedHeader.isBlank()) {
-                    float textWidth = font.getStringWidth(resolvedHeader) / 1000f * fontSize;
+                    cs.setFont(headerFont, fontSize);
+                    float textWidth = headerFont.getStringWidth(resolvedHeader) / 1000f * fontSize;
                     float x = (pageWidth - textWidth) / 2f;
                     float y = pageHeight - topPadding - fontSize;
                     cs.beginText();
@@ -1055,7 +1070,8 @@ public class PdfTools {
                 }
 
                 if (resolvedFooter != null && !resolvedFooter.isBlank()) {
-                    float textWidth = font.getStringWidth(resolvedFooter) / 1000f * fontSize;
+                    cs.setFont(footerFont, fontSize);
+                    float textWidth = footerFont.getStringWidth(resolvedFooter) / 1000f * fontSize;
                     float x = (pageWidth - textWidth) / 2f;
                     float y = bottomPadding;
                     cs.beginText();
