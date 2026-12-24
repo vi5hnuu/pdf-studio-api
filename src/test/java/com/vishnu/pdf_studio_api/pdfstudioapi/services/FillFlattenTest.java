@@ -219,4 +219,55 @@ class FillFlattenTest {
             Files.deleteIfExists(pdf);
         }
     }
+
+    private static String inkPng() throws IOException {
+        java.awt.image.BufferedImage ink = new java.awt.image.BufferedImage(40, 20,
+                java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        java.io.ByteArrayOutputStream png = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(ink, "png", png);
+        return java.util.Base64.getEncoder().encodeToString(png.toByteArray());
+    }
+
+    @Test
+    void aSignatureForAMissingOrNonSignatureFieldIsReported() throws Exception {
+        final Path form = formWithSignature();
+        try {
+            String ink = inkPng();
+            ApiException thrown = assertThrows(ApiException.class, () -> PdfTools.fillFlatten(form,
+                    Map.of(), Map.of("signature", ink, "nope", ink, "fullName", ink), true));
+            assertTrue(thrown.getMessage().contains("nope"), thrown.getMessage());
+            assertTrue(thrown.getMessage().contains("fullName"), thrown.getMessage());
+            assertFalse(thrown.getMessage().contains("signature,"), thrown.getMessage());
+        } finally {
+            Files.deleteIfExists(form);
+        }
+    }
+
+    @Test
+    void aSignatureOnARotatedPageIsTurnedOntoItsRectangle() throws Exception {
+        Path pdf = Files.createTempFile("fill-sign-rotated-", ".pdf");
+        try (PDDocument blank = new PDDocument()) {
+            PDPage page = new PDPage();
+            page.setRotation(90);
+            blank.addPage(page);
+            blank.save(pdf.toFile());
+        }
+        try {
+            Files.write(pdf, PdfTools.createForm(pdf, List.of(field("signature", "sign_here", 100))));
+            byte[] out = PdfTools.fillFlatten(pdf, Map.of(), Map.of("sign_here", inkPng()), false);
+            try (PDDocument doc = Loader.loadPDF(out)) {
+                var widget = doc.getDocumentCatalog().getAcroForm().getField("sign_here").getWidgets().get(0);
+                PDRectangle r = widget.getRectangle();
+                var ap = widget.getAppearance().getNormalAppearance().getAppearanceStream();
+                assertEquals(r.getHeight(), ap.getBBox().getWidth(), 0.01, "the box should be laid out upright");
+                java.awt.geom.Rectangle2D placed = ap.getBBox().transform(ap.getMatrix()).getBounds2D();
+                assertEquals(0, placed.getX(), 0.01);
+                assertEquals(0, placed.getY(), 0.01);
+                assertEquals(r.getWidth(), placed.getWidth(), 0.01);
+                assertEquals(r.getHeight(), placed.getHeight(), 0.01);
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
 }

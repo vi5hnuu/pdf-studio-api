@@ -3313,24 +3313,9 @@ public class PdfTools {
     }
 
     private static void placementOf(PDDocument doc, PDAnnotationWidget w, Map<String, Object> m) {
-        PDPage page = w.getPage();
-        int index = page == null ? -1 : doc.getPages().indexOf(page);
-        if (index < 0) {
-            for (int i = 0; i < doc.getNumberOfPages() && index < 0; i++) {
-                try {
-                    for (PDAnnotation a : doc.getPage(i).getAnnotations()) {
-                        if (a.getCOSObject() == w.getCOSObject()) {
-                            index = i;
-                            break;
-                        }
-                    }
-                } catch (IOException ignore) {
-                    // An unreadable annotation list cannot contain the widget we are looking for.
-                }
-            }
-            if (index < 0) return;
-            page = doc.getPage(index);
-        }
+        int index = pageIndexOf(doc, w);
+        if (index < 0) return;
+        PDPage page = doc.getPage(index);
         PDRectangle box = page.getCropBox();
         PDRectangle r = w.getRectangle();
         if (r == null || box.getWidth() <= 0 || box.getHeight() <= 0) return;
@@ -3340,6 +3325,51 @@ public class PdfTools {
                 "top", (box.getUpperRightY() - r.getUpperRightY()) / box.getHeight(),
                 "width", r.getWidth() / box.getWidth(),
                 "height", r.getHeight() / box.getHeight()));
+    }
+
+    /** The index of the page [w] sits on, from /P or else by search; -1 when it is on none. */
+    private static int pageIndexOf(PDDocument doc, PDAnnotationWidget w) {
+        PDPage page = w.getPage();
+        int index = page == null ? -1 : doc.getPages().indexOf(page);
+        for (int i = 0; i < doc.getNumberOfPages() && index < 0; i++) {
+            try {
+                for (PDAnnotation a : doc.getPage(i).getAnnotations()) {
+                    if (a.getCOSObject() == w.getCOSObject()) {
+                        index = i;
+                        break;
+                    }
+                }
+            } catch (IOException ignore) {
+                // An unreadable annotation list cannot contain the widget we are looking for.
+            }
+        }
+        return index;
+    }
+
+    /** The /Rotate of [w]'s page as 0, 90, 180 or 270. */
+    private static int pageRotation(PDDocument doc, PDAnnotationWidget w) {
+        int index = pageIndexOf(doc, w);
+        if (index < 0) return 0;
+        int rotation = ((doc.getPage(index).getRotation() % 360) + 360) % 360;
+        return rotation % 90 == 0 ? rotation : 0;
+    }
+
+    /**
+     * Maps an upright [width] x [height] box onto a widget rectangle on a page turned by
+     * [rotation], the way readers place a rotated widget's appearance.
+     */
+    private static Matrix uprightMatrix(int rotation, float width, float height) {
+        float tx = switch (rotation) {
+            case 90 -> height;
+            case 180 -> width;
+            default -> 0f;
+        };
+        float ty = switch (rotation) {
+            case 180 -> height;
+            case 270 -> width;
+            default -> 0f;
+        };
+        return Matrix.getRotateInstance(Math.toRadians(rotation), tx, ty);
     }
 
     /** Fills the given field values (by fully-qualified name), flattening the form if asked. */
@@ -3358,6 +3388,9 @@ public class PdfTools {
         try (PDDocument doc = PdfDocuments.load(pdfPath);
              ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
             PDAcroForm form = doc.getDocumentCatalog().getAcroForm();
+            // A drawn signature with nowhere to go was silently dropped.
+            List<String> rejected = new ArrayList<>(unusableSignatureFields(form, signatures));
+            if (form == null) rejectIfAny(rejected);
             if (form != null) {
                 form.setNeedAppearances(false);
                 List<PDField> filled = new ArrayList<>();
@@ -3367,7 +3400,6 @@ public class PdfTools {
                     //
                     // Signatures and push buttons hold no text value — PDFBox refuses one for
                     // either — and get-form-fields lists them, so clients send them. Skipped.
-                    List<String> rejected = new ArrayList<>();
                     for (Map.Entry<String, String> e : values.entrySet()) {
                         PDField field = form.getField(e.getKey());
                         if (field == null || e.getValue() == null) continue;
@@ -3384,11 +3416,8 @@ public class PdfTools {
                             rejected.add(e.getKey());
                         }
                     }
-                    if (!rejected.isEmpty()) {
-                        throw ApiException.badRequest("These fields would not accept the value given: "
-                                + String.join(", ", rejected) + ".");
-                    }
                 }
+                rejectIfAny(rejected);
                 regenerateOrFail(form, filled);
                 // Plus any field the producer left for the reader to draw (NeedAppearances):
                 // turning that flag off would otherwise leave them with nothing to show. The
@@ -3409,6 +3438,23 @@ public class PdfTools {
             doc.save(baos, CompressParameters.NO_COMPRESSION);
             return baos.toByteArray();
         }
+    }
+
+    private static void rejectIfAny(List<String> rejected) {
+        if (rejected.isEmpty()) return;
+        throw ApiException.badRequest("These fields would not accept the value given: "
+                + String.join(", ", rejected) + ".");
+    }
+
+    /** Names of drawn signatures whose field is missing or is not a signature field. */
+    private static List<String> unusableSignatureFields(PDAcroForm form, Map<String, String> signatures) {
+        if (signatures == null) return List.of();
+        List<String> unusable = new ArrayList<>();
+        for (Map.Entry<String, String> e : signatures.entrySet()) {
+            if (e.getValue() == null || e.getValue().isBlank()) continue;
+            if (form == null || !(form.getField(e.getKey()) instanceof PDSignatureField)) unusable.add(e.getKey());
+        }
+        return unusable;
     }
 
     /** Signature images are small drawings; anything far larger is not one. */
@@ -3449,13 +3495,20 @@ public class PdfTools {
             for (PDAnnotationWidget w : field.getWidgets()) {
                 PDRectangle r = w.getRectangle();
                 if (r == null) continue;
-                float scale = Math.min(r.getWidth() / image.getWidth(), r.getHeight() / image.getHeight());
+                // On a rotated page the box is laid out upright, as the reader sees it, and the
+                // matrix turns it back onto the widget's rectangle.
+                int rotation = pageRotation(doc, w);
+                boolean quarterTurn = rotation == 90 || rotation == 270;
+                float boxW = quarterTurn ? r.getHeight() : r.getWidth();
+                float boxH = quarterTurn ? r.getWidth() : r.getHeight();
+                float scale = Math.min(boxW / image.getWidth(), boxH / image.getHeight());
                 float iw = image.getWidth() * scale, ih = image.getHeight() * scale;
                 PDAppearanceStream ap = new PDAppearanceStream(doc);
                 ap.setResources(new PDResources());
-                ap.setBBox(new PDRectangle(r.getWidth(), r.getHeight()));
+                ap.setBBox(new PDRectangle(boxW, boxH));
+                if (rotation != 0) ap.setMatrix(uprightMatrix(rotation, boxW, boxH).createAffineTransform());
                 try (PDPageContentStream cs = new PDPageContentStream(doc, ap)) {
-                    cs.drawImage(image, (r.getWidth() - iw) / 2f, (r.getHeight() - ih) / 2f, iw, ih);
+                    cs.drawImage(image, (boxW - iw) / 2f, (boxH - ih) / 2f, iw, ih);
                 }
                 PDAppearanceDictionary dict = new PDAppearanceDictionary();
                 dict.setNormalAppearance(ap);
