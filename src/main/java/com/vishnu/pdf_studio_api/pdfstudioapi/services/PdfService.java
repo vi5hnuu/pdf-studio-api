@@ -708,6 +708,16 @@ public class PdfService {
         }
     }
 
+    /** Suggested fields for a printed form, for the editor to offer. */
+    public ResponseEntity<?> detectFormFields(MultipartFile file) {
+        try (OpenPdf opened = openPdf(file)) {
+            return ResponseEntity.ok(
+                    com.vishnu.pdf_studio_api.pdfstudioapi.util.FormFieldDetector.detectAsJson(opened.document()));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
     /** Fills the supplied field values, then flattens the form. */
     public ResponseEntity<Resource> fillFlatten(String outFileName, java.util.Map<String, String> values,
                                                 java.util.Map<String, String> signatures,

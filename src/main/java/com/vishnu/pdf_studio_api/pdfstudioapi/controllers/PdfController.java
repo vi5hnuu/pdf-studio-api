@@ -451,6 +451,13 @@ public class PdfController {
         return pdfService.getFormFields(file);
     }
 
+    /** Suggests form fields from a printed form's blanks, lines and boxes. Free, like get-form-fields. */
+    @ValidateUpload
+    @PostMapping(value = "/detect-form-fields", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<?> detectFormFields(@RequestPart("file") MultipartFile file) {
+        return pdfService.detectFormFields(file);
+    }
+
     /** Fills the supplied field values, then flattens the form unless asked to keep it fillable. */
     @ChargeCredits(tool = "fill-flatten")
     @ValidateUpload
