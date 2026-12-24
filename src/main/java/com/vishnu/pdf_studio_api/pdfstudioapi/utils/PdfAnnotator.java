@@ -4,6 +4,7 @@ import com.vishnu.pdf_studio_api.pdfstudioapi.exception.ApiException;
 import org.apache.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import com.vishnu.pdf_studio_api.pdfstudioapi.dto.request.AnnotatePdfRequest.AnnotationSpec;
+import com.vishnu.pdf_studio_api.pdfstudioapi.util.ImageBounds;
 import com.vishnu.pdf_studio_api.pdfstudioapi.util.PdfDocuments;
 import org.apache.pdfbox.pdfwriter.compress.CompressParameters;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -67,6 +68,10 @@ public final class PdfAnnotator {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
             if (specs != null) {
+                long images = specs.stream().filter(spec -> "image".equals(spec.getType())).count();
+                if (images > MAX_IMAGE_MARKS) {
+                    throw ApiException.badRequest("At most " + MAX_IMAGE_MARKS + " images can be placed at once.");
+                }
                 for (AnnotationSpec spec : specs) {
                     int pageIndex = spec.getPage() == null ? 0 : spec.getPage();
                     if (pageIndex < 0 || pageIndex >= doc.getNumberOfPages()) continue;
@@ -167,6 +172,7 @@ public final class PdfAnnotator {
 
     /** A decoded image's bytes are capped: an image mark is a signature or a small picture. */
     private static final int MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+    private static final int MAX_IMAGE_MARKS = 20;
 
     /** Draws an image mark into the page content, fitted to its rectangle. */
     private static void drawImage(PDDocument doc, PDPage page, AnnotationSpec spec) throws IOException {
@@ -179,6 +185,7 @@ public final class PdfAnnotator {
             throw ApiException.badRequest("An image mark is not a valid image.");
         }
         if (bytes.length > MAX_IMAGE_BYTES) throw ApiException.badRequest("An image mark is too large.");
+        ImageBounds.requireWithinLimit(bytes, "An image mark");
         PDImageXObject image;
         try {
             image = PDImageXObject.createFromByteArray(doc, bytes, "mark");

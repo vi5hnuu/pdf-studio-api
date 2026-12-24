@@ -10,6 +10,7 @@ import lombok.extern.slf4j.Slf4j;
 import com.vishnu.pdf_studio_api.pdfstudioapi.exception.ApiException;
 import com.vishnu.pdf_studio_api.pdfstudioapi.util.PdfRedactor;
 import com.vishnu.pdf_studio_api.pdfstudioapi.util.PdfDocuments;
+import com.vishnu.pdf_studio_api.pdfstudioapi.util.ImageBounds;
 import org.springframework.http.HttpStatus;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.multipdf.LayerUtility;
@@ -3387,6 +3388,7 @@ public class PdfTools {
 
     /** Signature images are small drawings; anything far larger is not one. */
     private static final int MAX_SIGNATURE_BYTES = 512 * 1024;
+    private static final int MAX_SIGNATURES = 20;
 
     /**
      * Draws each supplied PNG into its signature field's widget, scaled to fit and centred.
@@ -3397,6 +3399,9 @@ public class PdfTools {
     private static void drawSignatures(PDDocument doc, PDAcroForm form, Map<String, String> signatures)
             throws IOException {
         if (signatures == null) return;
+        if (signatures.size() > MAX_SIGNATURES) {
+            throw ApiException.badRequest("At most " + MAX_SIGNATURES + " signatures can be placed at once.");
+        }
         for (Map.Entry<String, String> e : signatures.entrySet()) {
             PDField field = form.getField(e.getKey());
             if (!(field instanceof PDSignatureField) || e.getValue() == null || e.getValue().isBlank()) continue;
@@ -3409,6 +3414,7 @@ public class PdfTools {
             if (png.length > MAX_SIGNATURE_BYTES) {
                 throw ApiException.badRequest("The signature for '" + e.getKey() + "' is too large.");
             }
+            ImageBounds.requireWithinLimit(png, "The signature for '" + e.getKey() + "'");
             PDImageXObject image;
             try {
                 image = PDImageXObject.createFromByteArray(doc, png, e.getKey());

@@ -180,6 +180,9 @@ class FillFlattenTest {
             }
             assertThrows(ApiException.class,
                     () -> PdfTools.fillFlatten(pdf, Map.of(), Map.of("sign_here", "%%%"), true));
+            Map<String, String> tooMany = new java.util.HashMap<>();
+            for (int i = 0; i < 21; i++) tooMany.put("sign_" + i, b64);
+            assertThrows(ApiException.class, () -> PdfTools.fillFlatten(pdf, Map.of(), tooMany, false));
         } finally {
             Files.deleteIfExists(pdf);
         }
