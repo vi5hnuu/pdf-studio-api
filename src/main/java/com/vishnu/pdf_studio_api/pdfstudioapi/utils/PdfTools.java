@@ -3670,13 +3670,7 @@ public class PdfTools {
                     || field instanceof PDSignatureField || field instanceof PDPushButton) continue;
             boolean changed = false;
             for (PDAnnotationWidget w : field.getWidgets()) {
-                // Only this API's own fill-time default. Colours an author chose, and any
-                // other producer's styling, are part of the form's design and stay.
-                if (!hasDefaultDataEntryStyling(w)) continue;
-                w.getCOSObject().removeItem(COSName.MK);
-                PDBorderStyleDictionary none = new PDBorderStyleDictionary();
-                none.setWidth(0);
-                w.setBorderStyle(none);
+                if (!stripDefaultDataEntryStyling(w)) continue;
                 // Force regeneration from the (now unstyled) characteristics.
                 w.getCOSObject().removeItem(COSName.AP);
                 changed = true;
@@ -3686,11 +3680,31 @@ public class PdfTools {
         regenerateOrFail(acroForm, restyled);
     }
 
-    /** Whether [w] carries exactly the grey outline and fill {@link #styleDataEntryWidget} defaults to. */
-    private static boolean hasDefaultDataEntryStyling(PDAnnotationWidget w) {
+    /**
+     * Removes the grey fill and the grey outline {@link #styleDataEntryWidget} defaults to,
+     * each on its own: an author may keep one default while choosing the other, or have no
+     * fill at all. Colours an author chose, and any other producer's styling, are part of the
+     * form's design and stay.
+     *
+     * @return whether anything was removed
+     */
+    private static boolean stripDefaultDataEntryStyling(PDAnnotationWidget w) {
         PDAppearanceCharacteristicsDictionary mk = w.getAppearanceCharacteristics();
         if (mk == null) return false;
-        return isGrey(mk.getBackground(), 0.96f) && (mk.getBorderColour() == null || isGrey(mk.getBorderColour(), 0.45f));
+        boolean changed = false;
+        if (isGrey(mk.getBackground(), DEFAULT_FIELD_FILL)) {
+            mk.getCOSObject().removeItem(COSName.BG);
+            changed = true;
+        }
+        if (isGrey(mk.getBorderColour(), DEFAULT_FIELD_BORDER)) {
+            mk.getCOSObject().removeItem(COSName.BC);
+            PDBorderStyleDictionary none = new PDBorderStyleDictionary();
+            none.setWidth(0);
+            w.setBorderStyle(none);
+            changed = true;
+        }
+        if (mk.getCOSObject().size() == 0) w.getCOSObject().removeItem(COSName.MK);
+        return changed;
     }
 
     private static boolean isGrey(PDColor colour, float level) {
@@ -3723,13 +3737,17 @@ public class PdfTools {
             w.setAppearanceCharacteristics(mk);
         }
         if (width > 0) {
-            mk.setBorderColour(rgb(f == null ? null : f.getBorderColor(), 0.45f));
+            mk.setBorderColour(rgb(f == null ? null : f.getBorderColor(), DEFAULT_FIELD_BORDER));
         }
         String background = f == null ? null : f.getBackgroundColor();
         if (!"none".equalsIgnoreCase(String.valueOf(background))) {
-            mk.setBackground(rgb(background, 0.96f));
+            mk.setBackground(rgb(background, DEFAULT_FIELD_FILL));
         }
     }
+
+    /** Grey levels of a data-entry widget's default fill and outline. */
+    private static final float DEFAULT_FIELD_FILL = 0.96f;
+    private static final float DEFAULT_FIELD_BORDER = 0.45f;
 
     private static String borderStyleName(String style) {
         if (style == null) return PDBorderStyleDictionary.STYLE_SOLID;

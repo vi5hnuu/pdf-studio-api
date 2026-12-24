@@ -87,6 +87,32 @@ class CreateFormTest {
         }
     }
 
+    @Test
+    void flatteningStripsEachDefaultEvenWhenTheOtherWasChosen() throws Exception {
+        // The styling was only stripped when fill and outline were both the default, so a
+        // borderless-fill field or a custom-outline field flattened with grey still on it.
+        Path pdf = onePagePdf();
+        try {
+            FormFieldSpec outlineOnly = spec("text", "outline_only", 200);
+            outlineOnly.setBackgroundColor("none");
+            FormFieldSpec redOutline = spec("text", "red_outline", 260);
+            redOutline.setBorderColor("#FF0000");
+            Path withForm = Files.createTempFile("flatten-test-", ".pdf");
+            Files.write(withForm, PdfTools.createForm(pdf, List.of(outlineOnly, redOutline)));
+            try (PDDocument doc = Loader.loadPDF(withForm.toFile());
+                 PDDocument out = Loader.loadPDF(PdfTools.flattenPdf(doc))) {
+                String content = pageContent(out);
+                assertFalse(content.contains("0.96 0.96 0.96 sc"), "default fill survived:\n" + content);
+                assertFalse(content.contains("0.45 0.45 0.45 SC"), "default outline survived:\n" + content);
+                assertTrue(content.contains("1 0 0 SC"), "the author's outline colour must stay:\n" + content);
+            } finally {
+                Files.deleteIfExists(withForm);
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
+
     /**
      * First page's drawing operators — its own content streams *and* the Form XObjects they
      * invoke.
