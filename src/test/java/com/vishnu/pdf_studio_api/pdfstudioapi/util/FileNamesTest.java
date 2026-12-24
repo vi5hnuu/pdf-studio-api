@@ -50,6 +50,15 @@ class FileNamesTest {
     }
 
     @Test
+    void truncationNeverSplitsACharacterOutsideTheBasicPlane() {
+        // U+1D400 MATHEMATICAL BOLD CAPITAL A is a letter stored as two UTF-16 units.
+        String sanitized = FileNames.sanitize("a" + "\uD835\uDC00".repeat(200));
+        assertFalse(Character.isHighSurrogate(sanitized.charAt(sanitized.length() - 1)),
+                "a lone high surrogate was left at the end");
+        assertEquals(120, sanitized.codePointCount(0, sanitized.length()));
+    }
+
+    @Test
     void keepsNonLatinNamesAndDatesThatLookLikeExtensions() {
         assertEquals("रिपोर्ट", FileNames.sanitize("रिपोर्ट.pdf"));
         assertEquals("Invoice 12.03.2026", FileNames.sanitize("Invoice 12.03.2026"));

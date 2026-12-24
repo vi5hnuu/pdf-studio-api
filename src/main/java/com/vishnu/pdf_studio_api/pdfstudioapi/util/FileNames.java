@@ -57,7 +57,10 @@ public final class FileNames {
         // result can never be a hidden file or a "." / ".." traversal token.
         base = base.replaceAll("_{2,}", "_").replaceAll("^[._]+", "").trim();
 
-        if (base.length() > MAX_LENGTH) base = base.substring(0, MAX_LENGTH).trim();
+        // By code point: cutting at a UTF-16 index can split a surrogate pair into a lone half.
+        if (base.codePointCount(0, base.length()) > MAX_LENGTH) {
+            base = base.substring(0, base.offsetByCodePoints(0, MAX_LENGTH)).trim();
+        }
         return base;
     }
 
