@@ -16,4 +16,6 @@ public class FillFlattenRequest {
     private String outFileName;
     // Field fully-qualified name -> value to fill before flattening.
     private Map<String, String> values;
+    // False keeps the form fillable after filling; null or true flattens it, as before.
+    private Boolean flatten;
 }

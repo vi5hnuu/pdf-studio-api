@@ -451,7 +451,7 @@ public class PdfController {
         return pdfService.getFormFields(file);
     }
 
-    /** Fills the supplied field values then flattens the form. */
+    /** Fills the supplied field values, then flattens the form unless asked to keep it fillable. */
     @ChargeCredits(tool = "fill-flatten")
     @ValidateUpload
     @PostMapping(value = "/fill-flatten", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -459,7 +459,8 @@ public class PdfController {
             @RequestPart(value = "fill-flatten-info", required = false) FillFlattenRequest req,
             @RequestPart("file") MultipartFile file) {
         if (req == null) req = new FillFlattenRequest();
-        return pdfService.fillFlatten(req.getOutFileName(), req.getValues(), file);
+        return pdfService.fillFlatten(req.getOutFileName(), req.getValues(),
+                !Boolean.FALSE.equals(req.getFlatten()), file);
     }
 
     /** Turns a PDF into a fillable form by adding real AcroForm fields. */

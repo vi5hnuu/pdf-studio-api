@@ -2594,9 +2594,11 @@ public class PdfTools {
             keystroke = "AFSpecial_KeystrokeEx(\"\");";
             formatScript = null;
         } else if ("phone".equals(format)) {
-            // AFSpecial_Keystroke(0) is the reader's built-in phone mask.
-            keystroke = "AFSpecial_Keystroke(0);";
-            formatScript = "AFSpecial_Format(0);";
+            // Digits and the usual separators only. This was AFSpecial_Keystroke(0), which is the
+            // US ZIP code mask, not a phone one, and even the phone mask (2) forces the US
+            // "(555) 555-5555" shape that rejects Indian and international numbers.
+            keystroke = PHONE_KEYSTROKE;
+            formatScript = null;
         } else if ("number".equals(format)) {
             // nDec, sepStyle, negStyle, currStyle, strCurrency, bCurrencyPrepend.
             //
@@ -2986,68 +2988,155 @@ public class PdfTools {
         cs.closePath();
     }
 
-    /** Lists a PDF's existing (terminal) AcroForm fields as JSON-friendly maps. */
+    /**
+     * Lists a PDF's existing (terminal) AcroForm fields as JSON-friendly maps.
+     *
+     * <p>Carries what a filling screen needs to present each field properly: its real type
+     * (including the format a text field was given), display and exported options, flags,
+     * tooltip, and where it sits, as fractions of the visible page with a top-left origin.
+     */
     public static List<Map<String, Object>> getFormFields(PDDocument doc) {
         List<Map<String, Object>> result = new ArrayList<>();
         PDAcroForm form = doc.getDocumentCatalog().getAcroForm();
         if (form == null) return result;
         for (PDField field : form.getFieldTree()) {
-            if (!(field instanceof org.apache.pdfbox.pdmodel.interactive.form.PDTerminalField)) continue;
+            if (!(field instanceof PDTerminalField terminal)) continue;
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("name", field.getFullyQualifiedName());
             String type;
-            List<String> options = null;
-            if (field instanceof PDCheckBox) {
+            if (field instanceof PDCheckBox cb) {
                 type = "checkbox";
+                m.put("on_value", cb.getOnValue());
             } else if (field instanceof PDRadioButton rb) {
                 type = "radio";
-                options = new ArrayList<>(rb.getExportValues());
-            } else if (field instanceof PDComboBox cb) {
-                type = "dropdown";
-                options = cb.getOptions();
-            } else if (field instanceof PDListBox lb) {
-                type = "dropdown";
-                options = lb.getOptions();
+                m.put("options", new ArrayList<>(rb.getExportValues().isEmpty()
+                        ? rb.getOnValues() : rb.getExportValues()));
+            } else if (field instanceof PDChoice choice) {
+                type = choice instanceof PDListBox ? "listbox" : "dropdown";
+                m.put("options", choice.getOptionsDisplayValues());
+                m.put("option_values", choice.getOptionsExportValues());
+                if (choice.isMultiSelect()) m.put("multi_select", true);
+                if (choice instanceof PDComboBox combo && combo.isEdit()) m.put("editable", true);
             } else if (field instanceof PDSignatureField) {
                 type = "signature";
+            } else if (field instanceof PDPushButton) {
+                type = "pushbutton";
+            } else if (field instanceof PDTextField tf) {
+                type = tf.isMultiline() ? "multiline" : "text";
+                if (tf.getMaxLen() > 0) m.put("max_length", tf.getMaxLen());
+                if (tf.isComb()) m.put("comb", true);
+                if (tf.isPassword()) m.put("password", true);
+                type = describeTextFormat(tf, type, m);
             } else {
                 type = "text";
             }
             m.put("type", type);
-            if (options != null) m.put("options", options);
+            String tooltip = field.getAlternateFieldName();
+            if (tooltip != null && !tooltip.isBlank()) m.put("tooltip", tooltip);
+            if (field.isRequired()) m.put("required", true);
+            if (field.isReadOnly()) m.put("read_only", true);
             try { m.put("value", field.getValueAsString()); } catch (Exception ignore) { m.put("value", ""); }
+            describePlacement(doc, terminal, m);
             result.add(m);
         }
         return result;
     }
 
-    /** Fills the given field values (by fully-qualified name), then flattens the form. */
+    /**
+     * Reads a text field's keystroke script to tell number, date, email and phone fields from
+     * plain text, so a filling screen can offer the right keyboard or a date picker.
+     */
+    private static String describeTextFormat(PDTextField tf, String fallback, Map<String, Object> m) {
+        PDFormFieldAdditionalActions aa = tf.getActions();
+        if (aa == null) return fallback;
+        String keystroke = scriptOf(aa.getK());
+        String validate = scriptOf(aa.getV());
+        java.util.regex.Matcher date = java.util.regex.Pattern
+                .compile("AFDate_(?:Keystroke|Format)Ex\\(\"([^\"]*)\"").matcher(keystroke);
+        if (date.find()) {
+            m.put("date_format", date.group(1));
+            return "date";
+        }
+        java.util.regex.Matcher number = java.util.regex.Pattern
+                .compile("AFNumber_Keystroke\\(\\s*(\\d+)").matcher(keystroke);
+        if (number.find()) {
+            m.put("decimals", Integer.parseInt(number.group(1)));
+            return "number";
+        }
+        if (keystroke.contains(PHONE_KEYSTROKE_MARK) || keystroke.contains("AFSpecial_Keystroke(2)")) return "phone";
+        if (validate.contains("valid email address")) return "email";
+        return fallback;
+    }
+
+    private static String scriptOf(org.apache.pdfbox.pdmodel.interactive.action.PDAction action) {
+        return action instanceof PDActionJavaScript js && js.getAction() != null ? js.getAction() : "";
+    }
+
+    /** The first widget's page index and rectangle, as fractions of the page's visible area. */
+    private static void describePlacement(PDDocument doc, PDTerminalField field, Map<String, Object> m) {
+        if (field.getWidgets().isEmpty()) return;
+        PDAnnotationWidget w = field.getWidgets().get(0);
+        PDPage page = w.getPage();
+        int index = page == null ? -1 : doc.getPages().indexOf(page);
+        if (index < 0) {
+            for (int i = 0; i < doc.getNumberOfPages() && index < 0; i++) {
+                try {
+                    for (PDAnnotation a : doc.getPage(i).getAnnotations()) {
+                        if (a.getCOSObject() == w.getCOSObject()) {
+                            index = i;
+                            break;
+                        }
+                    }
+                } catch (IOException ignore) {
+                    // An unreadable annotation list cannot contain the widget we are looking for.
+                }
+            }
+            if (index < 0) return;
+            page = doc.getPage(index);
+        }
+        PDRectangle box = page.getCropBox();
+        PDRectangle r = w.getRectangle();
+        if (r == null || box.getWidth() <= 0 || box.getHeight() <= 0) return;
+        m.put("page", index);
+        m.put("rect", Map.of(
+                "left", (r.getLowerLeftX() - box.getLowerLeftX()) / box.getWidth(),
+                "top", (box.getUpperRightY() - r.getUpperRightY()) / box.getHeight(),
+                "width", r.getWidth() / box.getWidth(),
+                "height", r.getHeight() / box.getHeight()));
+    }
+
+    /** Fills the given field values (by fully-qualified name), flattening the form if asked. */
     public static byte[] fillFlatten(Path pdfPath, Map<String, String> values) throws IOException {
+        return fillFlatten(pdfPath, values, true);
+    }
+
+    public static byte[] fillFlatten(Path pdfPath, Map<String, String> values, boolean flatten)
+            throws IOException {
         try (PDDocument doc = PdfDocuments.load(pdfPath);
              ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
             PDAcroForm form = doc.getDocumentCatalog().getAcroForm();
             if (form != null) {
                 form.setNeedAppearances(false);
+                List<PDField> filled = new ArrayList<>();
                 if (values != null) {
-                    // A field whose value will not set is reported, not swallowed. It used to be
-                    // ignored and then flatten() baked in the *empty* field — so the response was
-                    // a 200 carrying a form with the user's data missing, and nothing said so.
-                    // Flattening is irreversible, which makes a silent loss worse than a failure.
+                    // A field whose value will not set is reported, not swallowed: flattening
+                    // is irreversible, so baking in an empty field is worse than failing.
                     //
-                    // Signature fields are the exception, and are skipped rather than reported:
-                    // PDSignatureField.setValue(String) throws unconditionally — a signature is
-                    // not fillable as text by any caller — so there is nothing to lose and
-                    // nothing the client did wrong. Clients do send them: get-form-fields lists
-                    // them, so a form map built from that response includes one. Reporting them
-                    // would have failed every contract and agreement, which is most of what
-                    // anyone fills.
+                    // Signatures and push buttons hold no text value — PDFBox refuses one for
+                    // either — and get-form-fields lists them, so clients send them. Skipped.
                     List<String> rejected = new ArrayList<>();
                     for (Map.Entry<String, String> e : values.entrySet()) {
                         PDField field = form.getField(e.getKey());
                         if (field == null || e.getValue() == null) continue;
-                        if (field instanceof PDSignatureField) continue;
+                        if (field instanceof PDSignatureField || field instanceof PDPushButton) continue;
                         try {
-                            field.setValue(e.getValue());
+                            if (field instanceof PDChoice choice && choice.isMultiSelect()) {
+                                choice.setValue(e.getValue().isEmpty() ? List.of()
+                                        : List.of(e.getValue().split("\n")));
+                            } else {
+                                field.setValue(e.getValue());
+                            }
+                            filled.add(field);
                         } catch (Exception incompatible) {
                             rejected.add(e.getKey());
                         }
@@ -3057,14 +3146,45 @@ public class PdfTools {
                                 + String.join(", ", rejected) + ".");
                     }
                 }
-                try { form.refreshAppearances(); } catch (Exception ignore) {}
-                stripDataEntryStyling(form);
-                form.flatten();
+                // Plus any field the producer left for the reader to draw (NeedAppearances):
+                // turning that flag off would otherwise leave them with nothing to show.
+                for (PDField field : form.getFieldTree()) {
+                    if (!(field instanceof PDTerminalField) || filled.contains(field)) continue;
+                    if (field instanceof PDSignatureField || field instanceof PDPushButton) continue;
+                    if (field.getWidgets().stream().anyMatch(w -> w.getAppearance() == null)) filled.add(field);
+                }
+                regenerateOrFail(form, filled);
+                if (flatten) {
+                    stripDataEntryStyling(form);
+                    form.flatten();
+                }
             }
             doc.save(baos, CompressParameters.NO_COMPRESSION);
             return baos.toByteArray();
         }
     }
+
+    /**
+     * Rebuilds the appearance of [fields], failing the request if that is impossible.
+     *
+     * <p>A swallowed failure here left the value without an appearance, and flattening then
+     * baked in an empty box with a 200.
+     */
+    private static void regenerateOrFail(PDAcroForm form, List<PDField> fields) {
+        if (fields.isEmpty()) return;
+        try {
+            form.refreshAppearances(fields);
+        } catch (Exception e) {
+            throw ApiException.badRequest("The form could not display the values entered ("
+                    + e.getMessage() + "). Characters outside the form's font are a common cause.");
+        }
+    }
+
+    /** Marker inside {@link #PHONE_KEYSTROKE} by which get-form-fields recognises a phone field. */
+    private static final String PHONE_KEYSTROKE_MARK = "/^[0-9+()\\-\\s]*$/";
+    private static final String PHONE_KEYSTROKE =
+            "if (!event.willCommit && event.change && !" + PHONE_KEYSTROKE_MARK
+                    + ".test(event.change)) event.rc = false;";
 
     /**
      * Whether anything in the request needs more than WinAnsi.
@@ -3266,24 +3386,44 @@ public class PdfTools {
      * or unticked box is meaningful content in a flattened form rather than fill-time decoration.
      */
     private static void stripDataEntryStyling(PDAcroForm acroForm) {
-        try {
-            for (PDField field : acroForm.getFieldTree()) {
-                if (field instanceof PDCheckBox || field instanceof PDRadioButton) continue;
-                for (PDAnnotationWidget w : field.getWidgets()) {
-                    w.getCOSObject().removeItem(COSName.MK);
-                    PDBorderStyleDictionary none = new PDBorderStyleDictionary();
-                    none.setWidth(0);
-                    w.setBorderStyle(none);
-                    // Force regeneration from the (now unstyled) characteristics.
-                    w.getCOSObject().removeItem(COSName.AP);
-                }
+        List<PDField> restyled = new ArrayList<>();
+        for (PDField field : acroForm.getFieldTree()) {
+            // Signatures and buttons keep their own appearance: there is nothing to regenerate
+            // a signed signature from, and a button's face is its content.
+            if (field instanceof PDCheckBox || field instanceof PDRadioButton
+                    || field instanceof PDSignatureField || field instanceof PDPushButton) continue;
+            boolean changed = false;
+            for (PDAnnotationWidget w : field.getWidgets()) {
+                // Only this API's own fill-time default. Colours an author chose, and any
+                // other producer's styling, are part of the form's design and stay.
+                if (!hasDefaultDataEntryStyling(w)) continue;
+                w.getCOSObject().removeItem(COSName.MK);
+                PDBorderStyleDictionary none = new PDBorderStyleDictionary();
+                none.setWidth(0);
+                w.setBorderStyle(none);
+                // Force regeneration from the (now unstyled) characteristics.
+                w.getCOSObject().removeItem(COSName.AP);
+                changed = true;
             }
-            acroForm.refreshAppearances();
-        } catch (Exception e) {
-            // Never fail a flatten over cosmetics — a flattened form with grey boxes still beats
-            // no flattened form.
-            log.warn("Could not strip data-entry styling before flatten: {}", e.getMessage());
+            if (changed) restyled.add(field);
         }
+        regenerateOrFail(acroForm, restyled);
+    }
+
+    /** Whether [w] carries exactly the grey outline and fill {@link #styleDataEntryWidget} defaults to. */
+    private static boolean hasDefaultDataEntryStyling(PDAnnotationWidget w) {
+        PDAppearanceCharacteristicsDictionary mk = w.getAppearanceCharacteristics();
+        if (mk == null) return false;
+        return isGrey(mk.getBackground(), 0.96f) && (mk.getBorderColour() == null || isGrey(mk.getBorderColour(), 0.45f));
+    }
+
+    private static boolean isGrey(PDColor colour, float level) {
+        if (colour == null) return false;
+        float[] c = colour.getComponents();
+        if (c.length == 1) return Math.abs(c[0] - level) < 0.005f;
+        if (c.length != 3) return false;
+        for (float v : c) if (Math.abs(v - level) >= 0.005f) return false;
+        return true;
     }
 
     /**

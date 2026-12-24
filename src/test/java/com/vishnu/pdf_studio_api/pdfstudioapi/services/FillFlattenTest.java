@@ -18,7 +18,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Covers what fill-flatten does with a value a field will not take.
@@ -91,5 +91,56 @@ class FillFlattenTest {
         assertTrue(thrown.getMessage().contains("agree"),
                 "the failure should name the field, was: " + thrown.getMessage());
         assertTrue(form.toFile().exists());
+    }
+
+    @Test
+    void pushButtonsAreSkippedAndFieldsAreDescribed() throws Exception {
+        Path pdf = Files.createTempFile("fill-describe-", ".pdf");
+        try (PDDocument blank = new PDDocument()) {
+            blank.addPage(new org.apache.pdfbox.pdmodel.PDPage());
+            blank.save(pdf.toFile());
+        }
+        try {
+            FormFieldSpec date = field("date", "dob", 100);
+            date.setDateFormat("dd/mm/yyyy");
+            date.setFormat("date");
+            date.setRequired(true);
+            date.setTooltip("Date of birth");
+            FormFieldSpec button = field("pushbutton", "reset_all", 140);
+            button.setAction("reset");
+            Files.write(pdf, PdfTools.createForm(pdf, List.of(date, button)));
+
+            try (PDDocument doc = org.apache.pdfbox.Loader.loadPDF(pdf.toFile())) {
+                Map<String, Object> dob = PdfTools.getFormFields(doc).stream()
+                        .filter(m -> "dob".equals(m.get("name"))).findFirst().orElseThrow();
+                assertEquals("date", dob.get("type"));
+                assertEquals("dd/mm/yyyy", dob.get("date_format"));
+                assertEquals(Boolean.TRUE, dob.get("required"));
+                assertEquals("Date of birth", dob.get("tooltip"));
+                assertEquals(0, dob.get("page"));
+                assertNotNull(dob.get("rect"));
+            }
+
+            byte[] kept = assertDoesNotThrow(() -> PdfTools.fillFlatten(pdf,
+                    Map.of("dob", "01/02/2000", "reset_all", ""), false));
+            try (PDDocument out = org.apache.pdfbox.Loader.loadPDF(kept)) {
+                assertEquals("01/02/2000",
+                        out.getDocumentCatalog().getAcroForm().getField("dob").getValueAsString(),
+                        "keeping the form editable must keep the field and its value");
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
+
+    private static FormFieldSpec field(String type, String name, float y) {
+        FormFieldSpec f = new FormFieldSpec();
+        f.setType(type);
+        f.setName(name);
+        f.setX(72);
+        f.setY(y);
+        f.setWidth(160);
+        f.setHeight(22);
+        return f;
     }
 }
