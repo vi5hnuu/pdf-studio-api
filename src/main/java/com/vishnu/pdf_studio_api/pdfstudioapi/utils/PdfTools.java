@@ -3151,47 +3151,72 @@ public class PdfTools {
         if (form == null) return result;
         for (PDField field : form.getFieldTree()) {
             if (!(field instanceof PDTerminalField terminal)) continue;
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("name", field.getFullyQualifiedName());
-            String type;
-            if (field instanceof PDCheckBox cb) {
-                type = "checkbox";
-                m.put("on_value", cb.getOnValue());
-            } else if (field instanceof PDRadioButton rb) {
-                type = "radio";
-                m.put("options", new ArrayList<>(rb.getExportValues().isEmpty()
-                        ? rb.getOnValues() : rb.getExportValues()));
-                m.put("widgets", describeRadioWidgets(doc, rb));
-            } else if (field instanceof PDChoice choice) {
-                type = choice instanceof PDListBox ? "listbox" : "dropdown";
-                m.put("options", choice.getOptionsDisplayValues());
-                m.put("option_values", choice.getOptionsExportValues());
-                if (choice.isMultiSelect()) m.put("multi_select", true);
-                if (choice instanceof PDComboBox combo && combo.isEdit()) m.put("editable", true);
-            } else if (field instanceof PDSignatureField) {
-                type = "signature";
-            } else if (field instanceof PDPushButton) {
-                type = "pushbutton";
-            } else if (field instanceof PDTextField tf) {
-                type = tf.isMultiline() ? "multiline" : "text";
-                if (tf.getMaxLen() > 0) m.put("max_length", tf.getMaxLen());
-                if (tf.isComb()) m.put("comb", true);
-                if (tf.isPassword()) m.put("password", true);
-                type = describeTextFormat(tf, type, m);
-            } else {
-                type = "text";
+            // One malformed third-party field used to fail the whole listing.
+            try {
+                result.add(describeField(doc, terminal));
+            } catch (RuntimeException malformed) {
+                log.warn("get-form-fields: skipped unreadable field '{}' ({})",
+                        field.getFullyQualifiedName(), malformed.toString());
             }
-            m.put("type", type);
-            String tooltip = field.getAlternateFieldName();
-            if (tooltip != null && !tooltip.isBlank()) m.put("tooltip", tooltip);
-            if (field.isRequired()) m.put("required", true);
-            if (field.isReadOnly()) m.put("read_only", true);
-            m.put("value", valueOf(field));
-            describePlacement(doc, terminal, m);
-            describeRules(field, m);
-            result.add(m);
         }
         return result;
+    }
+
+    private static Map<String, Object> describeField(PDDocument doc, PDTerminalField field) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("name", field.getFullyQualifiedName());
+        String type;
+        if (field instanceof PDCheckBox cb) {
+            type = "checkbox";
+            m.put("on_value", onValueOf(cb));
+        } else if (field instanceof PDRadioButton rb) {
+            type = "radio";
+            m.put("options", new ArrayList<>(rb.getExportValues().isEmpty()
+                    ? rb.getOnValues() : rb.getExportValues()));
+            m.put("widgets", describeRadioWidgets(doc, rb));
+        } else if (field instanceof PDChoice choice) {
+            type = choice instanceof PDListBox ? "listbox" : "dropdown";
+            m.put("options", choice.getOptionsDisplayValues());
+            m.put("option_values", choice.getOptionsExportValues());
+            if (choice.isMultiSelect()) m.put("multi_select", true);
+            if (choice instanceof PDComboBox combo && combo.isEdit()) m.put("editable", true);
+        } else if (field instanceof PDSignatureField) {
+            type = "signature";
+        } else if (field instanceof PDPushButton) {
+            type = "pushbutton";
+        } else if (field instanceof PDTextField tf) {
+            type = tf.isMultiline() ? "multiline" : "text";
+            if (tf.getMaxLen() > 0) m.put("max_length", tf.getMaxLen());
+            if (tf.isComb()) m.put("comb", true);
+            if (tf.isPassword()) m.put("password", true);
+            type = describeTextFormat(tf, type, m);
+        } else {
+            type = "text";
+        }
+        m.put("type", type);
+        String tooltip = field.getAlternateFieldName();
+        if (tooltip != null && !tooltip.isBlank()) m.put("tooltip", tooltip);
+        if (field.isRequired()) m.put("required", true);
+        if (field.isReadOnly()) m.put("read_only", true);
+        m.put("value", valueOf(field));
+        describePlacement(doc, field, m);
+        describeRules(field, m);
+        return m;
+    }
+
+    /**
+     * A checkbox's on-state, read defensively: PDFBox's {@code getOnValue} assumes a first
+     * widget whose normal appearance is a state dictionary, and throws on anything else.
+     */
+    private static String onValueOf(PDCheckBox checkbox) {
+        for (PDAnnotationWidget w : checkbox.getWidgets()) {
+            PDAppearanceDictionary ap = w.getAppearance();
+            if (ap == null || ap.getNormalAppearance() == null || !ap.getNormalAppearance().isSubDictionary()) continue;
+            for (COSName state : ap.getNormalAppearance().getSubDictionary().keySet()) {
+                if (!COSName.Off.equals(state)) return state.getName();
+            }
+        }
+        return "";
     }
 
     /**
@@ -3223,7 +3248,7 @@ public class PdfTools {
             return "date";
         }
         java.util.regex.Matcher number = java.util.regex.Pattern
-                .compile("AFNumber_Keystroke\\(\\s*(\\d+)").matcher(keystroke);
+                .compile("AFNumber_Keystroke\\(\\s*(\\d{1,2})\\b").matcher(keystroke);
         if (number.find()) {
             m.put("decimals", Integer.parseInt(number.group(1)));
             return "number";

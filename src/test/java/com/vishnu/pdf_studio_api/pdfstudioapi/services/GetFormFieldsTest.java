@@ -3,9 +3,13 @@ package com.vishnu.pdf_studio_api.pdfstudioapi.services;
 import com.vishnu.pdf_studio_api.pdfstudioapi.dto.request.CreateFormRequest.FormFieldSpec;
 import com.vishnu.pdf_studio_api.pdfstudioapi.utils.PdfTools;
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.cos.COSArray;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
+import org.apache.pdfbox.pdmodel.interactive.form.PDAcroForm;
+import org.apache.pdfbox.pdmodel.interactive.form.PDTextField;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -60,6 +64,44 @@ class GetFormFieldsTest {
             try (PDDocument doc = Loader.loadPDF(pdf.toFile())) {
                 assertEquals("India", field(doc, "country").get("value"));
                 assertEquals("", field(doc, "languages").get("value"));
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
+
+    @Test
+    void malformedFieldsDoNotFailTheListing() throws Exception {
+        // A checkbox whose normal appearance is a single stream, a field with no widgets and a
+        // number format too long for an int each threw, and took every other field with them.
+        Path pdf = onePagePdf();
+        try {
+            FormFieldSpec box = spec("checkbox", "agree", 160);
+            box.setWidth(14);
+            box.setHeight(14);
+            FormFieldSpec amount = spec("number", "amount", 200);
+            amount.setFormat("number");
+            Files.write(pdf, PdfTools.createForm(pdf, List.of(box, amount, spec("text", "name", 240))));
+            try (PDDocument doc = Loader.loadPDF(Files.readAllBytes(pdf))) {
+                PDAcroForm acro = doc.getDocumentCatalog().getAcroForm();
+                var widget = acro.getField("agree").getWidgets().get(0);
+                var appearance = widget.getAppearance();
+                appearance.setNormalAppearance(new org.apache.pdfbox.pdmodel.interactive.annotation
+                        .PDAppearanceStream(doc));
+                ((PDTextField) acro.getField("amount")).getActions().setK(new org.apache.pdfbox.pdmodel
+                        .interactive.action.PDActionJavaScript("AFNumber_Keystroke(99999999999,0,0,0,\"\",true);"));
+                PDTextField orphan = new PDTextField(acro);
+                orphan.setPartialName("no_widgets");
+                orphan.getCOSObject().setItem(COSName.KIDS, new COSArray());
+                acro.getFields().add(orphan);
+                doc.save(pdf.toFile());
+            }
+            try (PDDocument doc = Loader.loadPDF(pdf.toFile())) {
+                List<Map<String, Object>> fields = PdfTools.getFormFields(doc);
+                assertEquals(List.of("agree", "amount", "name", "no_widgets"),
+                        fields.stream().map(m -> m.get("name")).toList());
+                assertEquals("checkbox", field(doc, "agree").get("type"));
+                assertEquals("text", field(doc, "amount").get("type"));
             }
         } finally {
             Files.deleteIfExists(pdf);
