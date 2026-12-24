@@ -753,4 +753,30 @@ class CreateFormTest {
             Files.deleteIfExists(pdf);
         }
     }
+
+    @Test
+    void replacingExistingFieldsRemovesTheOldOnes() throws Exception {
+        Path pdf = onePagePdf();
+        try {
+            FormFieldSpec a = spec("radio", "plan", 200);
+            a.setExportValue("basic");
+            FormFieldSpec b = spec("radio", "plan", 240);
+            b.setExportValue("pro");
+            Files.write(pdf, PdfTools.createForm(pdf, List.of(spec("text", "name", 160), a, b)));
+            try (PDDocument doc = Loader.loadPDF(pdf.toFile())) {
+                var plan = PdfTools.getFormFields(doc).stream()
+                        .filter(m -> "plan".equals(m.get("name"))).findFirst().orElseThrow();
+                assertEquals(2, ((List<?>) plan.get("widgets")).size());
+            }
+            byte[] edited = PdfTools.createForm(pdf, List.of(spec("text", "name", 300)), true);
+            try (PDDocument doc = Loader.loadPDF(edited)) {
+                PDAcroForm acro = doc.getDocumentCatalog().getAcroForm();
+                assertNotNull(acro.getField("name"));
+                assertNull(acro.getField("plan"), "the replaced form's fields must be gone");
+                assertEquals(1, doc.getPage(0).getAnnotations().size(), "old widgets left on the page");
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
 }

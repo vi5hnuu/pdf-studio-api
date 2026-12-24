@@ -738,10 +738,11 @@ public class PdfService {
     /** Adds real fillable AcroForm fields to a PDF from the supplied field specs. */
     public ResponseEntity<Resource> createForm(String outFileName,
                                                java.util.List<com.vishnu.pdf_studio_api.pdfstudioapi.dto.request.CreateFormRequest.FormFieldSpec> fields,
+                                               boolean replaceExisting,
                                                MultipartFile file) {
         if (outFileName == null || outFileName.isBlank()) outFileName = "fillable-form";
         try (TempFiles.Handle upload = TempFiles.of(file, ".pdf")) {
-            byte[] doc = PdfTools.createForm(upload.path(), fields);
+            byte[] doc = PdfTools.createForm(upload.path(), fields, replaceExisting);
             ByteArrayResource baR = new ByteArrayResource(doc);
             HttpHeaders headers = new HttpHeaders();
             headers.add(HttpHeaders.CONTENT_DISPOSITION, DownloadResponse.header(outFileName, "document", "pdf"));

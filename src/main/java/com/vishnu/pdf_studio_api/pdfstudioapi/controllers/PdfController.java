@@ -470,7 +470,8 @@ public class PdfController {
     public ResponseEntity<Resource> createForm(
             @Valid @RequestPart("create-form-info") CreateFormRequest req,
             @RequestPart("file") MultipartFile file) {
-        return pdfService.createForm(req.getOutFileName(), req.getFields(), file);
+        return pdfService.createForm(req.getOutFileName(), req.getFields(),
+                Boolean.TRUE.equals(req.getReplaceExisting()), file);
     }
 
     /** Returns the PDF bookmark/outline tree as JSON — no file download. */

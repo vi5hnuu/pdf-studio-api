@@ -2163,8 +2163,14 @@ public class PdfTools {
      * mobile viewers render these more faithfully than others.
      */
     public static byte[] createForm(Path pdfPath, List<FormFieldSpec> specs) throws IOException {
+        return createForm(pdfPath, specs, false);
+    }
+
+    public static byte[] createForm(Path pdfPath, List<FormFieldSpec> specs, boolean replaceExisting)
+            throws IOException {
         try (PDDocument doc = PdfDocuments.load(pdfPath);
              ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            if (replaceExisting) removeFormFields(doc);
 
             // Fields are added to the document's own form when it has one. Replacing it left the
             // existing fields as orphan widgets that no reader could fill any more.
@@ -2416,6 +2422,22 @@ public class PdfTools {
         radio.getCOSObject().setName(COSName.V, selected);
         // /DV too, so a reader's "Reset form" returns to the author's choice.
         radio.getCOSObject().setName(COSName.getPDFName("DV"), selected);
+    }
+
+    /** Removes every form field and its widgets, for a client sending the whole form back edited. */
+    private static void removeFormFields(PDDocument doc) throws IOException {
+        PDAcroForm acro = doc.getDocumentCatalog().getAcroForm();
+        if (acro == null) return;
+        Set<COSBase> widgets = new HashSet<>();
+        for (PDField field : acro.getFieldTree()) {
+            for (PDAnnotationWidget w : field.getWidgets()) widgets.add(w.getCOSObject());
+        }
+        for (PDPage page : doc.getPages()) {
+            List<PDAnnotation> annotations = page.getAnnotations();
+            if (annotations.removeIf(a -> widgets.contains(a.getCOSObject()))) page.setAnnotations(annotations);
+        }
+        acro.setFields(new ArrayList<>());
+        acro.getCOSObject().removeItem(COSName.CO);
     }
 
     /** Reserves [name] for a new root field, refusing one the document already uses. */
@@ -3034,6 +3056,7 @@ public class PdfTools {
                 type = "radio";
                 m.put("options", new ArrayList<>(rb.getExportValues().isEmpty()
                         ? rb.getOnValues() : rb.getExportValues()));
+                m.put("widgets", describeRadioWidgets(doc, rb));
             } else if (field instanceof PDChoice choice) {
                 type = choice instanceof PDListBox ? "listbox" : "dropdown";
                 m.put("options", choice.getOptionsDisplayValues());
@@ -3121,10 +3144,32 @@ public class PdfTools {
         return action instanceof PDActionJavaScript js && js.getAction() != null ? js.getAction() : "";
     }
 
+    /** Each radio option's on-state, page and rectangle, so an editor can rebuild the group. */
+    private static List<Map<String, Object>> describeRadioWidgets(PDDocument doc, PDRadioButton radio) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (PDAnnotationWidget w : radio.getWidgets()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            String onState = null;
+            PDAppearanceDictionary ap = w.getAppearance();
+            if (ap != null && ap.getNormalAppearance() != null && ap.getNormalAppearance().isSubDictionary()) {
+                for (COSName state : ap.getNormalAppearance().getSubDictionary().keySet()) {
+                    if (!COSName.Off.equals(state)) onState = state.getName();
+                }
+            }
+            m.put("on_value", onState);
+            placementOf(doc, w, m);
+            out.add(m);
+        }
+        return out;
+    }
+
     /** The first widget's page index and rectangle, as fractions of the page's visible area. */
     private static void describePlacement(PDDocument doc, PDTerminalField field, Map<String, Object> m) {
         if (field.getWidgets().isEmpty()) return;
-        PDAnnotationWidget w = field.getWidgets().get(0);
+        placementOf(doc, field.getWidgets().get(0), m);
+    }
+
+    private static void placementOf(PDDocument doc, PDAnnotationWidget w, Map<String, Object> m) {
         PDPage page = w.getPage();
         int index = page == null ? -1 : doc.getPages().indexOf(page);
         if (index < 0) {
