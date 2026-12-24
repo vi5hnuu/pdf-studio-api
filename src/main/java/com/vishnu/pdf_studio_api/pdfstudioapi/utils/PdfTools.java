@@ -2461,18 +2461,18 @@ public class PdfTools {
         radio.getCOSObject().setName(COSName.getPDFName("DV"), selected);
     }
 
-    /** Removes every form field and its widgets, for a client sending the whole form back edited. */
+    /**
+     * Removes every form field and every widget, for a client sending the whole form back
+     * edited. All widgets, not only the fields' own: older create-form output left widgets that
+     * no field referenced, and they stayed on the page through every edit.
+     */
     private static void removeFormFields(PDDocument doc) throws IOException {
-        PDAcroForm acro = doc.getDocumentCatalog().getAcroForm();
-        if (acro == null) return;
-        Set<COSBase> widgets = new HashSet<>();
-        for (PDField field : acro.getFieldTree()) {
-            for (PDAnnotationWidget w : field.getWidgets()) widgets.add(w.getCOSObject());
-        }
         for (PDPage page : doc.getPages()) {
             List<PDAnnotation> annotations = page.getAnnotations();
-            if (annotations.removeIf(a -> widgets.contains(a.getCOSObject()))) page.setAnnotations(annotations);
+            if (annotations.removeIf(a -> a instanceof PDAnnotationWidget)) page.setAnnotations(annotations);
         }
+        PDAcroForm acro = doc.getDocumentCatalog().getAcroForm();
+        if (acro == null) return;
         acro.setFields(new ArrayList<>());
         acro.getCOSObject().removeItem(COSName.CO);
     }

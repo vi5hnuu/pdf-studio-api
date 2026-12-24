@@ -913,4 +913,24 @@ class CreateFormTest {
             Files.deleteIfExists(pdf);
         }
     }
+
+    @Test
+    void replacingRemovesWidgetsNoFieldReferences() throws Exception {
+        Path pdf = onePagePdf();
+        try {
+            try (PDDocument doc = Loader.loadPDF(pdf.toFile())) {
+                org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationWidget orphan =
+                        new org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationWidget();
+                orphan.setRectangle(new PDRectangle(72, 500, 100, 20));
+                doc.getPage(0).getAnnotations().add(orphan);
+                doc.save(pdf.toFile());
+            }
+            byte[] out = PdfTools.createForm(pdf, List.of(spec("text", "name", 160)), true);
+            try (PDDocument doc = Loader.loadPDF(out)) {
+                assertEquals(1, doc.getPage(0).getAnnotations().size(), "the orphan widget was kept");
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
 }
