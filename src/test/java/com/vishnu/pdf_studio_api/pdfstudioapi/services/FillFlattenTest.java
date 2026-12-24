@@ -199,7 +199,7 @@ class FillFlattenTest {
         }
         try {
             Files.write(pdf, PdfTools.createForm(pdf, List.of(field("text", "name", 100), field("text", "note", 140))));
-            try (PDDocument doc = Loader.loadPDF(pdf.toFile())) {
+            try (PDDocument doc = Loader.loadPDF(Files.readAllBytes(pdf))) {
                 org.apache.pdfbox.pdmodel.interactive.form.PDField note =
                         doc.getDocumentCatalog().getAcroForm().getField("note");
                 // A value the form's Latin font has no glyphs for, left for the reader to draw.

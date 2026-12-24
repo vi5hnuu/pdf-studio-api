@@ -897,7 +897,7 @@ class CreateFormTest {
         Path pdf = onePagePdf();
         try {
             Files.write(pdf, PdfTools.createForm(pdf, List.of(spec("text", "name", 160))));
-            try (PDDocument doc = Loader.loadPDF(pdf.toFile())) {
+            try (PDDocument doc = Loader.loadPDF(Files.readAllBytes(pdf))) {
                 doc.getDocumentCatalog().getAcroForm().getCOSObject()
                         .setItem(COSName.XFA, new org.apache.pdfbox.cos.COSArray());
                 doc.save(pdf.toFile());
@@ -918,7 +918,7 @@ class CreateFormTest {
     void replacingRemovesWidgetsNoFieldReferences() throws Exception {
         Path pdf = onePagePdf();
         try {
-            try (PDDocument doc = Loader.loadPDF(pdf.toFile())) {
+            try (PDDocument doc = Loader.loadPDF(Files.readAllBytes(pdf))) {
                 org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationWidget orphan =
                         new org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationWidget();
                 orphan.setRectangle(new PDRectangle(72, 500, 100, 20));
