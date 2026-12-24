@@ -779,4 +779,90 @@ class CreateFormTest {
             Files.deleteIfExists(pdf);
         }
     }
+
+    private static FormFieldSpec conditional(String name, float y, String parent, String value) {
+        FormFieldSpec child = spec("text", name, y);
+        FormFieldSpec.Condition when = new FormFieldSpec.Condition();
+        when.setParentField(parent);
+        when.setValue(value);
+        child.setCondition(when);
+        return child;
+    }
+
+    /** The document-open show/hide script, or null when the document has none. */
+    private static String visibilityScript(PDDocument doc) throws IOException {
+        var names = doc.getDocumentCatalog().getNames();
+        if (names == null || names.getJavaScript() == null || names.getJavaScript().getNames() == null) return null;
+        var action = names.getJavaScript().getNames().get("pdfStudioFormVisibility");
+        return action == null ? null : action.getAction();
+    }
+
+    @Test
+    void addingFieldsKeepsTheConditionsOfFieldsAddedEarlier() throws Exception {
+        // The open script was rewritten from one request's specs, so a second add-form call
+        // dropped every earlier field's condition from it.
+        Path pdf = onePagePdf();
+        try {
+            FormFieldSpec country = spec("dropdown", "country", 160);
+            country.setOptions(List.of("India", "Other"));
+            Files.write(pdf, PdfTools.createForm(pdf,
+                    List.of(country, conditional("state", 200, "country", "India"))));
+            byte[] out = PdfTools.createForm(pdf, List.of(conditional("visa", 240, "country", "Other")));
+            try (PDDocument doc = Loader.loadPDF(out)) {
+                String script = visibilityScript(doc);
+                assertNotNull(script);
+                assertTrue(script.contains("\"state\""), "the earlier field's condition was lost:\n" + script);
+                assertTrue(script.contains("\"visa\""), "the new field's condition is missing:\n" + script);
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
+
+    @Test
+    void replacingTheFormDropsTheOldVisibilityScript() throws Exception {
+        Path pdf = onePagePdf();
+        try {
+            Files.write(pdf, PdfTools.createForm(pdf,
+                    List.of(spec("text", "name", 160), conditional("nick", 200, "name", "x"))));
+            byte[] out = PdfTools.createForm(pdf, List.of(spec("text", "name", 160)), true);
+            try (PDDocument doc = Loader.loadPDF(out)) {
+                assertNull(visibilityScript(doc), "a replaced form kept the old show/hide script");
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
+
+    @Test
+    void aParentAlreadyInTheDocumentDrivesANewConditionalField() throws Exception {
+        Path pdf = onePagePdf();
+        try {
+            FormFieldSpec box = spec("checkbox", "has_gst", 160);
+            box.setWidth(14);
+            box.setHeight(14);
+            FormFieldSpec name = spec("text", "name", 120);
+            name.setMinLength(2);
+            Files.write(pdf, PdfTools.createForm(pdf, List.of(box, name)));
+            byte[] out = PdfTools.createForm(pdf, List.of(
+                    conditional("gst_no", 200, "has_gst", "Yes"),
+                    conditional("alias", 240, "name", "1")));
+            try (PDDocument doc = Loader.loadPDF(out)) {
+                PDAcroForm acro = doc.getDocumentCatalog().getAcroForm();
+                var mouseUp = acro.getField("has_gst").getWidgets().get(0).getActions().getU();
+                assertNotNull(mouseUp, "the existing checkbox got no script for its new child");
+                assertTrue(((org.apache.pdfbox.pdmodel.interactive.action.PDActionJavaScript) mouseUp)
+                        .getAction().contains("gst_no"));
+
+                var validate = ((PDTextField) acro.getField("name")).getActions().getV();
+                assertNotNull(validate);
+                var next = validate.getNext();
+                assertNotNull(next, "the existing field's own validate script must be kept, with ours after it");
+                assertTrue(((org.apache.pdfbox.pdmodel.interactive.action.PDActionJavaScript) next.get(0))
+                        .getAction().contains("alias"));
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
 }

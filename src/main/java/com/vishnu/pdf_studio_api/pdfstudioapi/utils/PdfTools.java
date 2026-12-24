@@ -24,6 +24,7 @@ import org.apache.pdfbox.pdmodel.common.PDStream;
 import org.apache.pdfbox.pdmodel.font.PDFontDescriptor;
 import org.apache.pdfbox.pdmodel.common.filespecification.PDComplexFileSpecification;
 import org.apache.pdfbox.pdmodel.common.filespecification.PDEmbeddedFile;
+import org.apache.pdfbox.pdmodel.interactive.action.PDAction;
 import org.apache.pdfbox.pdmodel.interactive.action.PDActionJavaScript;
 import org.apache.pdfbox.pdmodel.interactive.action.PDFormFieldAdditionalActions;
 import org.apache.pdfbox.pdmodel.interactive.form.PDAcroForm;
@@ -2212,6 +2213,7 @@ public class PdfTools {
             if (existing != null) {
                 for (PDField field : existing.getFieldTree()) takenNames.add(field.getFullyQualifiedName());
             }
+            Set<String> existingNames = Set.copyOf(takenNames);
 
             if (specs == null) specs = new ArrayList<>();
 
@@ -2381,8 +2383,9 @@ public class PdfTools {
             // key was absent and the order was whatever the reader picked.
             if (!calculationOrder.isEmpty()) acro.setCalcOrder(dependencyOrder(calculationOrder, specs));
 
-            addInitialVisibilityScript(doc, specs);
             recordConditions(acro, specs);
+            writeInitialVisibilityScript(doc, acro);
+            wireExistingParents(doc, acro, childrenByParent, existingNames);
 
             if (!rejectedValues.isEmpty()) {
                 throw ApiException.badRequest("These fields would not accept the default value given: "
@@ -2833,26 +2836,30 @@ public class PdfTools {
         return script.toString();
     }
 
+    /** Name-tree key of the document-open script that applies every recorded condition. */
+    private static final String VISIBILITY_SCRIPT_NAME = "pdfStudioFormVisibility";
+
     /**
      * A document-level script that applies every condition once when the file is opened.
      *
      * <p>Without it a conditional field would stay visible until its parent was touched, which
-     * is the opposite of what the author asked for.
+     * is the opposite of what the author asked for. Built from the conditions recorded on the
+     * finished form rather than from one request, so fields added earlier keep theirs and a
+     * replaced form does not keep the old one's.
      */
-    private static void addInitialVisibilityScript(PDDocument doc, List<FormFieldSpec> specs) {
+    private static void writeInitialVisibilityScript(PDDocument doc, PDAcroForm acro) {
         StringBuilder script = new StringBuilder();
-        for (FormFieldSpec child : specs) {
-            FormFieldSpec.Condition c = child.getCondition();
-            if (c == null || c.getParentField() == null || c.getParentField().isBlank()) continue;
-            if (child.getName() == null || child.getName().isBlank()) continue;
-            script.append("try { var p = this.getField(\"").append(jsString(c.getParentField().trim()))
-                    .append("\"); var t = this.getField(\"").append(jsString(child.getName().trim()))
+        for (PDField field : acro.getFieldTree()) {
+            FormFieldSpec.Condition c = recordedCondition(field);
+            if (c == null) continue;
+            script.append("try { var p = this.getField(\"").append(jsString(c.getParentField()))
+                    .append("\"); var t = this.getField(\"").append(jsString(field.getFullyQualifiedName()))
                     .append("\"); if (p && t) { var v = p.value; t.display = (")
                     .append(conditionPredicate("v", c))
                     .append(") ? display.visible : display.hidden; } } catch (e) {}\n");
         }
-        if (script.length() == 0) return;
         PDDocumentNameDictionary names = doc.getDocumentCatalog().getNames();
+        if (names == null && script.length() == 0) return;
         if (names == null) names = new PDDocumentNameDictionary(doc.getDocumentCatalog());
         PDJavascriptNameTreeNode tree = names.getJavaScript();
         if (tree == null) tree = new PDJavascriptNameTreeNode();
@@ -2863,10 +2870,73 @@ public class PdfTools {
         } catch (IOException ignore) {
             // No existing tree to merge; ours becomes the only entry.
         }
-        entries.put("pdfStudioFormVisibility", new PDActionJavaScript(script.toString()));
-        tree.setNames(entries);
-        names.setJavascript(tree);
+        if (script.length() == 0) {
+            if (entries.remove(VISIBILITY_SCRIPT_NAME) == null) return;
+        } else {
+            entries.put(VISIBILITY_SCRIPT_NAME, new PDActionJavaScript(script.toString()));
+        }
+        if (entries.isEmpty()) {
+            names.setJavascript(null);
+        } else {
+            tree.setNames(entries);
+            names.setJavascript(tree);
+        }
         doc.getDocumentCatalog().setNames(names);
+    }
+
+    /** The condition this API recorded on [field], or null when it has none or it is unreadable. */
+    private static FormFieldSpec.Condition recordedCondition(PDField field) {
+        String json = field.getCOSObject().getString(CONDITION_KEY);
+        if (json == null) return null;
+        try {
+            Map<?, ?> rule = new ObjectMapper().readValue(json, Map.class);
+            Object parent = rule.get("parent");
+            if (!(parent instanceof String p) || p.isBlank()) return null;
+            FormFieldSpec.Condition c = new FormFieldSpec.Condition();
+            c.setParentField(p);
+            c.setOperator(rule.get("operator") instanceof String op ? op : null);
+            c.setValue(rule.get("value") instanceof String v ? v : null);
+            return c;
+        } catch (IOException malformed) {
+            return null;
+        }
+    }
+
+    /**
+     * Wires show/hide for children whose parent was already in the document. The parent was not
+     * built by this request, so nothing else would attach the script that reacts to it.
+     * Appended after any action the field already runs, so its own behaviour is kept.
+     */
+    private static void wireExistingParents(PDDocument doc, PDAcroForm acro,
+                                            Map<String, List<FormFieldSpec>> childrenByParent,
+                                            Set<String> existingNames) {
+        for (Map.Entry<String, List<FormFieldSpec>> entry : childrenByParent.entrySet()) {
+            if (!existingNames.contains(entry.getKey())) continue;
+            PDField parent = acro.getField(entry.getKey());
+            if (parent instanceof PDCheckBox || parent instanceof PDRadioButton) {
+                String script = toggleShowHide(parent.getFullyQualifiedName(), entry.getValue());
+                for (PDAnnotationWidget w : ((PDTerminalField) parent).getWidgets()) {
+                    PDAnnotationAdditionalActions actions = w.getActions() == null
+                            ? new PDAnnotationAdditionalActions() : w.getActions();
+                    actions.setU(chained(actions.getU(), javascript(doc, script)));
+                    w.setActions(actions);
+                }
+            } else if (parent instanceof PDVariableText field) {
+                PDFormFieldAdditionalActions actions = field.getActions() == null
+                        ? new PDFormFieldAdditionalActions() : field.getActions();
+                actions.setV(chained(actions.getV(), javascript(doc, showHide(entry.getValue(), "event.value"))));
+                field.setActions(actions);
+            }
+        }
+    }
+
+    /** [added] run after [existing] through its /Next chain, or alone when there is none. */
+    private static PDAction chained(PDAction existing, PDAction added) {
+        if (existing == null) return added;
+        List<PDAction> next = existing.getNext() == null ? new ArrayList<>() : new ArrayList<>(existing.getNext());
+        next.add(added);
+        existing.setNext(next);
+        return existing;
     }
 
     /** Field-dictionary key holding a field's visibility condition as JSON. */
