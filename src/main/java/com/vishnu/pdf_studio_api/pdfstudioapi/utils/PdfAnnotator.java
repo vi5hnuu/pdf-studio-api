@@ -1,6 +1,10 @@
 package com.vishnu.pdf_studio_api.pdfstudioapi.utils;
 
+import com.vishnu.pdf_studio_api.pdfstudioapi.exception.ApiException;
+import org.apache.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState;
+import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import com.vishnu.pdf_studio_api.pdfstudioapi.dto.request.AnnotatePdfRequest.AnnotationSpec;
+import com.vishnu.pdf_studio_api.pdfstudioapi.util.ImageBounds;
 import com.vishnu.pdf_studio_api.pdfstudioapi.util.PdfDocuments;
 import org.apache.pdfbox.pdfwriter.compress.CompressParameters;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -64,10 +68,21 @@ public final class PdfAnnotator {
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
 
             if (specs != null) {
+                long images = specs.stream().filter(spec -> "image".equals(spec.getType())).count();
+                if (images > MAX_IMAGE_MARKS) {
+                    throw ApiException.badRequest("At most " + MAX_IMAGE_MARKS + " images can be placed at once.");
+                }
                 for (AnnotationSpec spec : specs) {
                     int pageIndex = spec.getPage() == null ? 0 : spec.getPage();
                     if (pageIndex < 0 || pageIndex >= doc.getNumberOfPages()) continue;
                     PDPage page = doc.getPage(pageIndex);
+                    // Pictures and signatures travel in this one request. They used to go one stamp
+                    // call each after the annotate call, so each cost another credit and a failure
+                    // halfway left a half-finished file.
+                    if ("image".equals(spec.getType())) {
+                        drawImage(doc, page, spec);
+                        continue;
+                    }
                     PDAnnotation annotation = build(spec, page);
                     if (annotation == null) continue;
 
@@ -153,6 +168,39 @@ public final class PdfAnnotator {
             case "note" -> note(spec, page);
             default -> null;
         };
+    }
+
+    /** A decoded image's bytes are capped: an image mark is a signature or a small picture. */
+    private static final int MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+    private static final int MAX_IMAGE_MARKS = 20;
+
+    /** Draws an image mark into the page content, fitted to its rectangle. */
+    private static void drawImage(PDDocument doc, PDPage page, AnnotationSpec spec) throws IOException {
+        PDRectangle r = rect(spec.getRect(), page);
+        if (r == null || spec.getImage() == null || spec.getImage().isBlank()) return;
+        byte[] bytes;
+        try {
+            bytes = java.util.Base64.getDecoder().decode(spec.getImage());
+        } catch (IllegalArgumentException notBase64) {
+            throw ApiException.badRequest("An image mark is not a valid image.");
+        }
+        if (bytes.length > MAX_IMAGE_BYTES) throw ApiException.badRequest("An image mark is too large.");
+        ImageBounds.requireWithinLimit(bytes, "An image mark");
+        PDImageXObject image;
+        try {
+            image = PDImageXObject.createFromByteArray(doc, bytes, "mark");
+        } catch (IOException | IllegalArgumentException unreadable) {
+            throw ApiException.badRequest("An image mark is not a valid image.");
+        }
+        try (PDPageContentStream cs = new PDPageContentStream(
+                doc, page, PDPageContentStream.AppendMode.APPEND, true, true)) {
+            if (spec.getOpacity() != null && spec.getOpacity() < 1f) {
+                PDExtendedGraphicsState gs = new PDExtendedGraphicsState();
+                gs.setNonStrokingAlphaConstant(clamp01(spec.getOpacity()));
+                cs.setGraphicsStateParameters(gs);
+            }
+            cs.drawImage(image, r.getLowerLeftX(), r.getLowerLeftY(), r.getWidth(), r.getHeight());
+        }
     }
 
     // ── Types ────────────────────────────────────────────────────────────────────
@@ -263,7 +311,7 @@ public final class PdfAnnotator {
 
         float size = spec.getFontSize() == null
                 ? 12f
-                : Math.max(4f, spec.getFontSize() * page.getMediaBox().getHeight());
+                : Math.max(4f, spec.getFontSize() * page.getCropBox().getHeight());
 
         PDAnnotationFreeText text = new PDAnnotationFreeText();
         text.setRectangle(r);
@@ -294,13 +342,14 @@ public final class PdfAnnotator {
 
     // ── Geometry ─────────────────────────────────────────────────────────────────
     // Everything arrives as a fraction of the page with the origin top-left; PDF user space has
-    // its origin bottom-left. That flip happens here and nowhere else.
+    // its origin bottom-left. That flip happens here and nowhere else. The page is its crop box,
+    // which is what the app renders and draws on.
 
     private static float[] pointOf(List<Float> xy, PDPage page) {
-        PDRectangle box = page.getMediaBox();
+        PDRectangle box = page.getCropBox();
         return new float[]{
-                xy.get(0) * box.getWidth(),
-                box.getHeight() - xy.get(1) * box.getHeight()
+                box.getLowerLeftX() + xy.get(0) * box.getWidth(),
+                box.getUpperRightY() - xy.get(1) * box.getHeight()
         };
     }
 
@@ -316,19 +365,19 @@ public final class PdfAnnotator {
 
     private static PDRectangle rect(List<Float> r, PDPage page) {
         if (r == null || r.size() < 4) return null;
-        PDRectangle box = page.getMediaBox();
-        float x = r.get(0) * box.getWidth();
+        PDRectangle box = page.getCropBox();
+        float x = box.getLowerLeftX() + r.get(0) * box.getWidth();
         float w = r.get(2) * box.getWidth();
         float h = r.get(3) * box.getHeight();
         // The incoming y is the box's *top*; PDRectangle wants its bottom.
-        float y = box.getHeight() - (r.get(1) * box.getHeight()) - h;
+        float y = box.getUpperRightY() - (r.get(1) * box.getHeight()) - h;
         return new PDRectangle(x, y, w, h);
     }
 
     /** A stroke width given as a fraction of the page's shorter side, in points. */
     private static float strokeWidth(AnnotationSpec spec, PDPage page) {
         if (spec.getStrokeWidth() == null) return 2f;
-        PDRectangle box = page.getMediaBox();
+        PDRectangle box = page.getCropBox();
         return Math.max(0.5f, spec.getStrokeWidth() * Math.min(box.getWidth(), box.getHeight()));
     }
 

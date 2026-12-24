@@ -291,4 +291,25 @@ class PdfAnnotatorTest {
         assertEquals(Boolean.TRUE, req.getAnnotations().get(2).getArrow());
         assertEquals("#FFFF00", req.getAnnotations().get(3).getFillColor());
     }
+
+    @Test
+    void anImageMarkIsDrawnInTheSameRequest() throws Exception {
+        java.awt.image.BufferedImage ink = new java.awt.image.BufferedImage(20, 10,
+                java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        java.io.ByteArrayOutputStream png = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(ink, "png", png);
+        AnnotationSpec image = spec("image");
+        image.setRect(rect(0.1f, 0.1f, 0.2f, 0.1f));
+        image.setImage(java.util.Base64.getEncoder().encodeToString(png.toByteArray()));
+        Path pdf = onePagePdf();
+        try {
+            byte[] out = PdfAnnotator.annotate(pdf, List.of(image));
+            try (PDDocument doc = Loader.loadPDF(out)) {
+                var xobjects = doc.getPage(0).getResources().getXObjectNames();
+                assertTrue(xobjects.iterator().hasNext(), "the image was not drawn onto the page");
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
 }

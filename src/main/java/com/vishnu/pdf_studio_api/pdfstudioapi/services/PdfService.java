@@ -708,11 +708,23 @@ public class PdfService {
         }
     }
 
+    /** Suggested fields for a printed form, for the editor to offer. */
+    public ResponseEntity<?> detectFormFields(MultipartFile file) {
+        try (OpenPdf opened = openPdf(file)) {
+            return ResponseEntity.ok(
+                    com.vishnu.pdf_studio_api.pdfstudioapi.util.FormFieldDetector.detectAsJson(opened.document()));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
     /** Fills the supplied field values, then flattens the form. */
-    public ResponseEntity<Resource> fillFlatten(String outFileName, java.util.Map<String, String> values, MultipartFile file) {
-        if (outFileName == null || outFileName.isBlank()) outFileName = "filled-flattened";
+    public ResponseEntity<Resource> fillFlatten(String outFileName, java.util.Map<String, String> values,
+                                                java.util.Map<String, String> signatures,
+                                                boolean flatten, MultipartFile file) {
+        if (outFileName == null || outFileName.isBlank()) outFileName = flatten ? "filled-flattened" : "filled";
         try (TempFiles.Handle upload = TempFiles.of(file, ".pdf")) {
-            return pdfResponse(PdfTools.fillFlatten(upload.path(), values), outFileName);
+            return pdfResponse(PdfTools.fillFlatten(upload.path(), values, signatures, flatten), outFileName);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
@@ -736,10 +748,11 @@ public class PdfService {
     /** Adds real fillable AcroForm fields to a PDF from the supplied field specs. */
     public ResponseEntity<Resource> createForm(String outFileName,
                                                java.util.List<com.vishnu.pdf_studio_api.pdfstudioapi.dto.request.CreateFormRequest.FormFieldSpec> fields,
+                                               boolean replaceExisting,
                                                MultipartFile file) {
         if (outFileName == null || outFileName.isBlank()) outFileName = "fillable-form";
         try (TempFiles.Handle upload = TempFiles.of(file, ".pdf")) {
-            byte[] doc = PdfTools.createForm(upload.path(), fields);
+            byte[] doc = PdfTools.createForm(upload.path(), fields, replaceExisting);
             ByteArrayResource baR = new ByteArrayResource(doc);
             HttpHeaders headers = new HttpHeaders();
             headers.add(HttpHeaders.CONTENT_DISPOSITION, DownloadResponse.header(outFileName, "document", "pdf"));
@@ -781,6 +794,9 @@ public class PdfService {
         if (outFileName == null || outFileName.isBlank()) outFileName = "no-blank-pages";
         try (TempFiles.Handle upload = TempFiles.of(file, ".pdf")) {
             var result = PdfTools.removeBlankPagesDetailed(upload.path(), threshold);
+            if (result.removed() == 0) {
+                throw ApiException.nothingChanged("No blank pages were found, so nothing was removed. No credit was used.");
+            }
             byte[] doc = result.document();
             ByteArrayResource baR = new ByteArrayResource(doc);
             HttpHeaders headers = new HttpHeaders();

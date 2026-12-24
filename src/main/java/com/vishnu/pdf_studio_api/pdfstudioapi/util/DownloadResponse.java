@@ -38,9 +38,7 @@ public final class DownloadResponse {
         String filename = FileNames.safeBaseName(baseName, fallback) + "." + extension;
 
         HttpHeaders headers = new HttpHeaders();
-        headers.setContentDisposition(ContentDisposition.attachment()
-                .filename(filename)
-                .build());
+        headers.set(HttpHeaders.CONTENT_DISPOSITION, disposition(filename, fallback, extension));
         headers.setContentLength(bytes.length);
         headers.setContentType(contentType);
         // Results are per-request and often sensitive; never let a proxy or browser retain them.
@@ -67,15 +65,27 @@ public final class DownloadResponse {
      * @param extension without the dot, e.g. {@code "pdf"}
      */
     public static String header(String baseName, String fallback, String extension) {
-        // Deliberately the charset-free overload. Passing UTF-8 makes Spring wrap the plain
-        // `filename=` value as an RFC 2047 encoded-word (=?UTF-8?Q?name?=), which is a mail
-        // header encoding and not valid in HTTP — a client reading only `filename=` saved the
-        // file under that literal string. FileNames.sanitize already restricts the name to
-        // ASCII, so there is nothing for the charset form to encode.
-        return ContentDisposition.attachment()
-                .filename(FileNames.safeBaseName(baseName, fallback) + "." + extension)
-                .build()
-                .toString();
+        return disposition(FileNames.safeBaseName(baseName, fallback) + "." + extension, fallback, extension);
+    }
+
+    /**
+     * An attachment header carrying the name twice: an ASCII {@code filename=} for old clients
+     * and an RFC 5987 {@code filename*=} with the real, possibly non-Latin, name.
+     *
+     * <p>Not Spring's charset overload: it wraps the plain value as an RFC 2047 mail
+     * encoded-word, which HTTP clients reading {@code filename=} saved literally.
+     */
+    static String disposition(String filename, String fallback, String extension) {
+        String ascii = filename.replaceAll("[^\\x20-\\x7E]", "_").replaceAll("_{2,}", "_");
+        if (ascii.replace("_", "").replace("." + extension, "").isBlank()) {
+            ascii = FileNames.safeBaseName(fallback, "output") + "." + extension;
+        }
+        String header = "attachment; filename=\"" + ascii.replace("\"", "") + "\"";
+        if (!ascii.equals(filename)) {
+            header += "; filename*=UTF-8''" + java.net.URLEncoder
+                    .encode(filename, java.nio.charset.StandardCharsets.UTF_8).replace("+", "%20");
+        }
+        return header;
     }
 
     /** Convenience for tools that return a ZIP archive. */

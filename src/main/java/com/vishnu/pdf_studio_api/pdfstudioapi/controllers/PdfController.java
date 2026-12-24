@@ -451,7 +451,15 @@ public class PdfController {
         return pdfService.getFormFields(file);
     }
 
-    /** Fills the supplied field values then flattens the form. */
+    /** Suggests form fields from a printed form's blanks, lines and boxes. Free, like get-form-fields. */
+    @HeavyTool
+    @ValidateUpload
+    @PostMapping(value = "/detect-form-fields", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<?> detectFormFields(@RequestPart("file") MultipartFile file) {
+        return pdfService.detectFormFields(file);
+    }
+
+    /** Fills the supplied field values, then flattens the form unless asked to keep it fillable. */
     @ChargeCredits(tool = "fill-flatten")
     @ValidateUpload
     @PostMapping(value = "/fill-flatten", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -459,7 +467,8 @@ public class PdfController {
             @RequestPart(value = "fill-flatten-info", required = false) FillFlattenRequest req,
             @RequestPart("file") MultipartFile file) {
         if (req == null) req = new FillFlattenRequest();
-        return pdfService.fillFlatten(req.getOutFileName(), req.getValues(), file);
+        return pdfService.fillFlatten(req.getOutFileName(), req.getValues(), req.getSignatures(),
+                !Boolean.FALSE.equals(req.getFlatten()), file);
     }
 
     /** Turns a PDF into a fillable form by adding real AcroForm fields. */
@@ -469,7 +478,8 @@ public class PdfController {
     public ResponseEntity<Resource> createForm(
             @Valid @RequestPart("create-form-info") CreateFormRequest req,
             @RequestPart("file") MultipartFile file) {
-        return pdfService.createForm(req.getOutFileName(), req.getFields(), file);
+        return pdfService.createForm(req.getOutFileName(), req.getFields(),
+                Boolean.TRUE.equals(req.getReplaceExisting()), file);
     }
 
     /** Returns the PDF bookmark/outline tree as JSON — no file download. */

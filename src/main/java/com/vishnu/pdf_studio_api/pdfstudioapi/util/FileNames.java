@@ -15,7 +15,13 @@ public final class FileNames {
     private static final int MAX_LENGTH = 120;
 
     /** Anything outside this set is replaced with '_'. Deliberately conservative. */
-    private static final String UNSAFE = "[^A-Za-z0-9 ._()\\-\\[\\]]";
+    // Letters and digits of any script: a Hindi name such as "रिपोर्ट" used to become all
+    // underscores and fall back to a generic name. Quotes, semicolons and control characters —
+    // the ones that can break a header — are still replaced.
+    private static final String UNSAFE = "[^\\p{L}\\p{M}\\p{N} ._()\\-\\[\\]]";
+
+    /** What counts as a file extension: "pdf", "docx", "mp4" — not the "2026" of "Invoice 12.03.2026". */
+    private static final java.util.regex.Pattern EXTENSION = java.util.regex.Pattern.compile("[A-Za-z][A-Za-z0-9]{0,4}");
 
     private FileNames() {}
 
@@ -51,7 +57,10 @@ public final class FileNames {
         // result can never be a hidden file or a "." / ".." traversal token.
         base = base.replaceAll("_{2,}", "_").replaceAll("^[._]+", "").trim();
 
-        if (base.length() > MAX_LENGTH) base = base.substring(0, MAX_LENGTH).trim();
+        // By code point: cutting at a UTF-16 index can split a surrogate pair into a lone half.
+        if (base.codePointCount(0, base.length()) > MAX_LENGTH) {
+            base = base.substring(0, base.offsetByCodePoints(0, MAX_LENGTH)).trim();
+        }
         return base;
     }
 
@@ -59,6 +68,7 @@ public final class FileNames {
     public static String stripExtension(String filename) {
         if (filename == null) return "";
         int dot = filename.lastIndexOf('.');
-        return dot > 0 ? filename.substring(0, dot) : filename;
+        if (dot <= 0 || !EXTENSION.matcher(filename.substring(dot + 1)).matches()) return filename;
+        return filename.substring(0, dot);
     }
 }

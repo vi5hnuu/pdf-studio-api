@@ -52,7 +52,10 @@ public final class FormFonts {
     public static FormFonts prepare(PDDocument doc, PDAcroForm acro, boolean needsUnicode)
             throws IOException {
         PDFont latin = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
-        PDResources dr = new PDResources();
+        // Merged into the form's existing resources: fields already in the document name their
+        // fonts there, and replacing the dictionary broke them.
+        PDResources dr = acro.getDefaultResources();
+        if (dr == null) dr = new PDResources();
         dr.put(COSName.getPDFName(LATIN_RESOURCE), latin);
 
         PDFont unicode = null;

@@ -29,6 +29,10 @@ import java.util.Set;
 public class CreateFormRequest {
     private String outFileName;
 
+    // True when the client loaded the document's existing fields into the editor and is sending
+    // the whole form back: the old fields are removed first. Otherwise new fields are added.
+    private Boolean replaceExisting;
+
     @NotEmpty(message = "fields must contain at least one field")
     @Valid
     private List<FormFieldSpec> fields;

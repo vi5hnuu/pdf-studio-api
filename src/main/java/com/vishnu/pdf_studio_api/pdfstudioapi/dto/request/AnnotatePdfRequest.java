@@ -81,5 +81,8 @@ public class AnnotatePdfRequest {
         /** Fraction of the page height. */
         private Float fontSize;
         private Boolean bold;
+
+        /** Base64 PNG or JPEG for an "image" mark, drawn into {@link #rect}. */
+        private String image;
     }
 }
