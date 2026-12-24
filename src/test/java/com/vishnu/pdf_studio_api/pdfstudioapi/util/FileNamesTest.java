@@ -48,4 +48,12 @@ class FileNamesTest {
     void truncatesLongNames() {
         assertTrue(FileNames.sanitize("a".repeat(500)).length() <= 120);
     }
+
+    @Test
+    void keepsNonLatinNamesAndDatesThatLookLikeExtensions() {
+        assertEquals("रिपोर्ट", FileNames.sanitize("रिपोर्ट.pdf"));
+        assertEquals("Invoice 12.03.2026", FileNames.sanitize("Invoice 12.03.2026"));
+        org.junit.jupiter.api.Assertions.assertTrue(
+                DownloadResponse.header("रिपोर्ट", "document", "pdf").contains("filename*=UTF-8''"));
+    }
 }
