@@ -452,6 +452,7 @@ public class PdfController {
     }
 
     /** Suggests form fields from a printed form's blanks, lines and boxes. Free, like get-form-fields. */
+    @HeavyTool
     @ValidateUpload
     @PostMapping(value = "/detect-form-fields", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<?> detectFormFields(@RequestPart("file") MultipartFile file) {

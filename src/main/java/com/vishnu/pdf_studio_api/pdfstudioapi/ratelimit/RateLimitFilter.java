@@ -76,6 +76,8 @@ public class RateLimitFilter extends OncePerRequestFilter {
             "compress-pdf", "grayscale-pdf", "remove-blank-pages", "analyze-pdf",
             "optimize-pdf", "repair-pdf", "extract-images", "n-up", "redact-pdf",
             "split-by-size", "image-to-pdf", "pdf-to-json",
+            // Free, so without this nothing bounds how often its per-page analysis runs.
+            "detect-form-fields",
             // Billing endpoints: each outbound Razorpay/Play API call costs real money or
             // consumes a provider quota, and the balance mutation runs under a row lock.
             // Draw on the tight bucket so no signed-in user can spam them.
