@@ -3112,12 +3112,25 @@ public class PdfTools {
             if (tooltip != null && !tooltip.isBlank()) m.put("tooltip", tooltip);
             if (field.isRequired()) m.put("required", true);
             if (field.isReadOnly()) m.put("read_only", true);
-            try { m.put("value", field.getValueAsString()); } catch (Exception ignore) { m.put("value", ""); }
+            m.put("value", valueOf(field));
             describePlacement(doc, terminal, m);
             describeRules(field, m);
             result.add(m);
         }
         return result;
+    }
+
+    /**
+     * The field's value as a client sends it back. For a choice field PDFBox's string form is a
+     * bracketed list ("[A]", "[]"), which filled straight back in as literal text.
+     */
+    private static String valueOf(PDField field) {
+        try {
+            if (field instanceof PDChoice choice) return String.join("\n", choice.getValue());
+            return field.getValueAsString();
+        } catch (Exception unreadable) {
+            return "";
+        }
     }
 
     /**
