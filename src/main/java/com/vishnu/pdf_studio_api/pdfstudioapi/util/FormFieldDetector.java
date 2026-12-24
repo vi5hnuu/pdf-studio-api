@@ -28,8 +28,13 @@ public final class FormFieldDetector {
     /** Detection is per page and costs CPU; forms longer than this are mostly continuation pages. */
     public static final int MAX_PAGES = 10;
 
+    /** Past this many suggestions a page is a table or a drawing, not a form, and reviewing them would be useless. */
+    static final int MAX_CANDIDATES_PER_PAGE = 150;
+
     private static final float MIN_BLANK_WIDTH = 40f;
     private static final float FIELD_HEIGHT = 16f;
+    /** Segments whose baselines are this close are one printed line. */
+    private static final float SAME_LINE_TOLERANCE = 2f;
 
     private FormFieldDetector() {
     }
@@ -71,10 +76,14 @@ public final class FormFieldDetector {
             graphics.processPage(page);
             blanks.addAll(graphics.underlines);
             boxes.addAll(graphics.boxes);
-            blanks.addAll(colonGaps(lines, page.getCropBox()));
+            for (Rectangle2D gap : colonGaps(lines, page.getCropBox())) {
+                // "Invoice No: 1234" set in a different size can sit on its own baseline.
+                if (!overlapsText(gap, lines)) blanks.add(gap);
+            }
 
             List<Rectangle2D> taken = new ArrayList<>();
             for (Rectangle2D box : boxes) {
+                if (taken.size() >= MAX_CANDIDATES_PER_PAGE) break;
                 if (overlapsText(box, lines) || overlapsAny(box, taken)) continue;
                 boolean square = Math.abs(box.getWidth() - box.getHeight()) < 3 && box.getWidth() <= 24;
                 String label = labelLeftOf(box, lines, square);
@@ -83,6 +92,7 @@ public final class FormFieldDetector {
                 all.add(candidate(type, label, i, box, names));
             }
             for (Rectangle2D blank : blanks) {
+                if (taken.size() >= MAX_CANDIDATES_PER_PAGE) break;
                 Rectangle2D field = new Rectangle2D.Float((float) blank.getX(), (float) blank.getY(),
                         (float) blank.getWidth(), FIELD_HEIGHT);
                 if (overlapsAny(field, taken)) continue;
@@ -105,24 +115,55 @@ public final class FormFieldDetector {
 
     // ── Text ────────────────────────────────────────────────────────────────────
 
-    /** One line of text: its characters in user space (bottom-left origin). */
-    private record Line(List<TextPosition> chars, float baseline) {
+    /** One character, positioned in PDF user space like the graphics it is compared with. */
+    private record Glyph(String text, float x, float width) {
+        float right() {
+            return x + width;
+        }
+    }
+
+    /** One printed line: its characters left to right, and its baseline in user space. */
+    private record Line(List<Glyph> chars, float baseline) {
         String text() {
             StringBuilder s = new StringBuilder();
-            for (TextPosition t : chars) s.append(t.getUnicode());
+            for (Glyph g : chars) s.append(g.text());
             return s.toString();
         }
     }
 
+    /**
+     * The page's text as printed lines. The stripper reports one segment per word, so segments
+     * on one baseline are joined, with a space where the producer left a gap and two where the
+     * gap is wide enough to separate two labels.
+     *
+     * <p>{@link TextPosition} coordinates are relative to the crop box, while the graphics are
+     * in user space, so the crop box origin is added back here.
+     */
     private static List<Line> textLines(PDDocument doc, int pageIndex) throws IOException {
         List<Line> lines = new ArrayList<>();
-        float pageHeight = doc.getPage(pageIndex).getCropBox().getUpperRightY();
+        PDRectangle crop = doc.getPage(pageIndex).getCropBox();
+        float originX = crop.getLowerLeftX();
+        float top = crop.getUpperRightY();
         PDFTextStripper stripper = new PDFTextStripper() {
             @Override
             protected void writeString(String text, List<TextPosition> positions) {
                 if (positions.isEmpty()) return;
-                // TextPosition's Y is from the top; flip to user space.
-                lines.add(new Line(new ArrayList<>(positions), pageHeight - positions.get(0).getYDirAdj()));
+                // getYDirAdj is measured down from the top of the crop box.
+                float baseline = top - positions.get(0).getYDirAdj();
+                List<Glyph> glyphs = new ArrayList<>(positions.size());
+                for (TextPosition t : positions) {
+                    glyphs.add(new Glyph(t.getUnicode(), originX + t.getXDirAdj(), t.getWidthDirAdj()));
+                }
+                Line last = lines.isEmpty() ? null : lines.get(lines.size() - 1);
+                if (last == null || Math.abs(last.baseline() - baseline) > SAME_LINE_TOLERANCE) {
+                    lines.add(new Line(glyphs, baseline));
+                    return;
+                }
+                Glyph previous = last.chars().get(last.chars().size() - 1);
+                float gap = glyphs.get(0).x() - previous.right();
+                float space = Math.max(1f, positions.get(0).getWidthOfSpace());
+                last.chars().add(new Glyph(gap > 3 * space ? "  " : " ", previous.right(), Math.max(0f, gap)));
+                last.chars().addAll(glyphs);
             }
         };
         stripper.setSortByPosition(true);
@@ -135,10 +176,10 @@ public final class FormFieldDetector {
     private static List<Rectangle2D> underscoreRuns(List<Line> lines) {
         List<Rectangle2D> out = new ArrayList<>();
         for (Line line : lines) {
-            TextPosition start = null, end = null;
+            Glyph start = null, end = null;
             int run = 0;
-            for (TextPosition t : line.chars()) {
-                if ("_".equals(t.getUnicode())) {
+            for (Glyph t : line.chars()) {
+                if ("_".equals(t.text())) {
                     if (start == null) start = t;
                     end = t;
                     run++;
@@ -154,10 +195,8 @@ public final class FormFieldDetector {
         return out;
     }
 
-    private static Rectangle2D spanOf(TextPosition start, TextPosition end, float baseline) {
-        float x = start.getXDirAdj();
-        float right = end.getXDirAdj() + end.getWidthDirAdj();
-        return new Rectangle2D.Float(x, baseline, right - x, FIELD_HEIGHT);
+    private static Rectangle2D spanOf(Glyph start, Glyph end, float baseline) {
+        return new Rectangle2D.Float(start.x(), baseline, end.right() - start.x(), FIELD_HEIGHT);
     }
 
     /** "Name:" with nothing after it on the line, leaving room to write. */
@@ -166,14 +205,24 @@ public final class FormFieldDetector {
         float rightMargin = page.getUpperRightX() - 36;
         for (Line line : lines) {
             String text = line.text().stripTrailing();
-            if (!text.endsWith(":") || text.length() < 3 || text.length() > 40) continue;
-            TextPosition last = line.chars().get(line.chars().size() - 1);
-            float x = last.getXDirAdj() + last.getWidthDirAdj() + 6;
+            if (!text.endsWith(":")) continue;
+            // The label is the line's last phrase; earlier ones belong to blanks of their own.
+            String label = text.substring(text.lastIndexOf("  ") + 1).trim();
+            if (label.length() < 3 || label.length() > 40) continue;
+            Glyph last = lastVisible(line);
+            float x = last.right() + 6;
             float width = Math.min(220, rightMargin - x);
             if (width < 80) continue;
             out.add(new Rectangle2D.Float(x, line.baseline() - 3, width, FIELD_HEIGHT));
         }
         return out;
+    }
+
+    private static Glyph lastVisible(Line line) {
+        for (int i = line.chars().size() - 1; i > 0; i--) {
+            if (!line.chars().get(i).text().isBlank()) return line.chars().get(i);
+        }
+        return line.chars().get(0);
     }
 
     /** The text immediately to the left of [r] on its line, or just above it. */
@@ -185,11 +234,10 @@ public final class FormFieldDetector {
             if (dy > Math.max(10, r.getHeight())) continue;
             StringBuilder label = new StringBuilder();
             double gap = Double.MAX_VALUE;
-            for (TextPosition t : line.chars()) {
-                double right = t.getXDirAdj() + t.getWidthDirAdj();
-                if (right > r.getX() + 1 || "_".equals(t.getUnicode())) continue;
-                label.append(t.getUnicode());
-                gap = r.getX() - right;
+            for (Glyph t : line.chars()) {
+                if (t.right() > r.getX() + 1 || "_".equals(t.text())) continue;
+                label.append(t.text());
+                if (!t.text().isBlank()) gap = r.getX() - t.right();
             }
             String text = clean(label.toString());
             if (text.isEmpty() || gap > 200) continue;
@@ -203,8 +251,8 @@ public final class FormFieldDetector {
             for (Line line : lines) {
                 if (Math.abs(line.baseline() - r.getY()) > 8) continue;
                 StringBuilder label = new StringBuilder();
-                for (TextPosition t : line.chars()) {
-                    if (t.getXDirAdj() >= r.getMaxX() && t.getXDirAdj() - r.getMaxX() < 150) label.append(t.getUnicode());
+                for (Glyph t : line.chars()) {
+                    if (t.x() >= r.getMaxX() && t.x() - r.getMaxX() < 150) label.append(t.text());
                 }
                 String text = clean(label.toString());
                 if (!text.isEmpty()) return text;
@@ -224,9 +272,9 @@ public final class FormFieldDetector {
     private static boolean overlapsText(Rectangle2D r, List<Line> lines) {
         Rectangle2D inner = new Rectangle2D.Double(r.getX() + 2, r.getY() + 2, r.getWidth() - 4, r.getHeight() - 4);
         for (Line line : lines) {
-            for (TextPosition t : line.chars()) {
-                if (t.getUnicode().isBlank() || "_".equals(t.getUnicode())) continue;
-                if (inner.contains(t.getXDirAdj() + t.getWidthDirAdj() / 2, line.baseline() + 2)) return true;
+            for (Glyph t : line.chars()) {
+                if (t.text().isBlank() || "_".equals(t.text())) continue;
+                if (inner.contains(t.x() + t.width() / 2, line.baseline() + 2)) return true;
             }
         }
         return false;
@@ -315,6 +363,10 @@ public final class FormFieldDetector {
         }
 
         private void keep(boolean stroked) {
+            if (boxes.size() + underlines.size() >= MAX_CANDIDATES_PER_PAGE) {
+                endPath();
+                return;
+            }
             for (Rectangle2D r : pendingRects) {
                 double w = r.getWidth(), h = r.getHeight();
                 // Thin filled rectangles are how many producers draw rules.
