@@ -633,4 +633,124 @@ class CreateFormTest {
             Files.deleteIfExists(pdf);
         }
     }
+
+    @Test
+    void aCheckboxDrivesTheFieldsItShowsAndHides() throws Exception {
+        // Show/hide scripts were attached only through the validate action, which toggles never
+        // get, so a checkbox-controlled field never reacted to the checkbox.
+        Path pdf = onePagePdf();
+        try {
+            FormFieldSpec box = spec("checkbox", "has_gst", 200);
+            box.setWidth(14);
+            box.setHeight(14);
+            FormFieldSpec child = spec("text", "gst_no", 240);
+            FormFieldSpec.Condition when = new FormFieldSpec.Condition();
+            when.setParentField("has_gst");
+            when.setValue("Yes");
+            child.setCondition(when);
+            byte[] form = PdfTools.createForm(pdf, List.of(box, child));
+            try (PDDocument doc = Loader.loadPDF(form)) {
+                PDCheckBox cb = (PDCheckBox) doc.getDocumentCatalog().getAcroForm().getField("has_gst");
+                assertNotNull(cb.getWidgets().get(0).getActions().getU(), "no mouse-up script");
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
+
+    @Test
+    void aRadioGroupTakesItsFlagsFromAnyOptionAndSelectsOnlyOne() throws Exception {
+        Path pdf = onePagePdf();
+        try {
+            FormFieldSpec a = spec("radio", "plan", 200);
+            a.setExportValue("basic");
+            a.setChecked(true);
+            FormFieldSpec b = spec("radio", "plan", 240);
+            b.setExportValue("pro");
+            b.setChecked(true);
+            b.setRequired(true);
+            byte[] form = PdfTools.createForm(pdf, List.of(a, b));
+            try (PDDocument doc = Loader.loadPDF(form)) {
+                PDRadioButton radio = (PDRadioButton) doc.getDocumentCatalog().getAcroForm().getField("plan");
+                assertTrue(radio.isRequired(), "required on the second option was dropped");
+                assertEquals("basic", radio.getValue());
+                long on = radio.getWidgets().stream()
+                        .filter(w -> !"Off".equals(w.getAppearanceState().getName())).count();
+                assertEquals(1, on, "more than one option shows as selected");
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
+
+    @Test
+    void aPushButtonHasAVisibleFace() throws Exception {
+        Path pdf = onePagePdf();
+        try {
+            FormFieldSpec button = spec("pushbutton", "send", 200);
+            button.setAction("reset");
+            button.setCaption("जमा करें");
+            byte[] form = PdfTools.createForm(pdf, List.of(button));
+            try (PDDocument doc = Loader.loadPDF(form)) {
+                PDField field = doc.getDocumentCatalog().getAcroForm().getField("send");
+                assertNotNull(field.getWidgets().get(0).getAppearance().getNormalAppearance());
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
+
+    @Test
+    void calculationsAreOrderedByWhatTheyRead() throws Exception {
+        Path pdf = onePagePdf();
+        try {
+            FormFieldSpec total = spec("number", "total", 200);
+            FormFieldSpec.CalculationSpec sum = new FormFieldSpec.CalculationSpec();
+            sum.setFields(List.of("subtotal", "tax"));
+            total.setCalculation(sum);
+            FormFieldSpec subtotal = spec("number", "subtotal", 240);
+            FormFieldSpec.CalculationSpec sub = new FormFieldSpec.CalculationSpec();
+            sub.setFields(List.of("a", "b"));
+            subtotal.setCalculation(sub);
+            byte[] form = PdfTools.createForm(pdf, List.of(total, subtotal));
+            try (PDDocument doc = Loader.loadPDF(form)) {
+                List<PDField> order = doc.getDocumentCatalog().getAcroForm().getCalcOrder();
+                assertEquals(List.of("subtotal", "total"),
+                        order.stream().map(PDField::getPartialName).toList());
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
+
+    @Test
+    void existingFieldsSurviveAndCannotBeShadowed() throws Exception {
+        Path pdf = onePagePdf();
+        try {
+            byte[] first = PdfTools.createForm(pdf, List.of(spec("text", "name", 200)));
+            Files.write(pdf, first);
+            byte[] second = PdfTools.createForm(pdf, List.of(spec("text", "email", 240)));
+            try (PDDocument doc = Loader.loadPDF(second)) {
+                PDAcroForm acro = doc.getDocumentCatalog().getAcroForm();
+                assertNotNull(acro.getField("name"), "the document's own field was dropped");
+                assertNotNull(acro.getField("email"));
+            }
+            Files.write(pdf, second);
+            assertThrows(ApiException.class,
+                    () -> PdfTools.createForm(pdf, List.of(spec("text", "name", 280))));
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
+
+    @Test
+    void aNameWithAPeriodIsAClientError() throws Exception {
+        Path pdf = onePagePdf();
+        try {
+            assertThrows(ApiException.class,
+                    () -> PdfTools.createForm(pdf, List.of(spec("text", "a.b", 200))));
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
 }

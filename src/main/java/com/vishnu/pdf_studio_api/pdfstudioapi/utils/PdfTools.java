@@ -41,6 +41,7 @@ import org.apache.pdfbox.pdmodel.interactive.form.PDPushButton;
 import org.apache.pdfbox.pdmodel.interactive.form.PDTerminalField;
 import org.apache.pdfbox.pdmodel.interactive.form.PDVariableText;
 import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationWidget;
+import org.apache.pdfbox.pdmodel.interactive.action.PDAnnotationAdditionalActions;
 import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotation;
 import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationLink;
 import org.apache.pdfbox.pdmodel.interactive.action.PDActionURI;
@@ -2165,8 +2166,15 @@ public class PdfTools {
         try (PDDocument doc = PdfDocuments.load(pdfPath);
              ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
 
-            PDAcroForm acro = new PDAcroForm(doc);
+            // Fields are added to the document's own form when it has one. Replacing it left the
+            // existing fields as orphan widgets that no reader could fill any more.
+            PDAcroForm existing = doc.getDocumentCatalog().getAcroForm();
+            PDAcroForm acro = existing != null ? existing : new PDAcroForm(doc);
             doc.getDocumentCatalog().setAcroForm(acro);
+            Set<String> takenNames = new HashSet<>();
+            if (existing != null) {
+                for (PDField field : existing.getFieldTree()) takenNames.add(field.getFullyQualifiedName());
+            }
 
             if (specs == null) specs = new ArrayList<>();
 
@@ -2175,19 +2183,19 @@ public class PdfTools {
             // a 200. The Unicode face is only embedded when the document actually needs it, so
             // an all-Latin form is unchanged.
             FormFonts fonts = FormFonts.prepare(doc, acro, needsUnicodeFont(specs));
-            acro.setDefaultAppearance("/" + FormFonts.LATIN_RESOURCE + " 0 Tf 0 g");
+            if (acro.getDefaultAppearance() == null || acro.getDefaultAppearance().isBlank()) {
+                acro.setDefaultAppearance("/" + FormFonts.LATIN_RESOURCE + " 0 Tf 0 g");
+            }
             acro.setNeedAppearances(true);
 
             // Radio options share one field, grouped by name; everything else is standalone.
             Map<String, List<FormFieldSpec>> radioGroups = new LinkedHashMap<>();
-            List<FormFieldSpec> singles = new ArrayList<>();
             for (FormFieldSpec f : specs) {
                 if ("radio".equalsIgnoreCase(f.getType())) {
                     radioGroups.computeIfAbsent(safeName(f.getName(), "radio"), k -> new ArrayList<>()).add(f);
-                } else {
-                    singles.add(f);
                 }
             }
+            Set<String> builtGroups = new HashSet<>();
 
             // Calculation order: a reader runs calculations in the order named by /CO, so a
             // total that depends on a subtotal has to come after it.
@@ -2200,10 +2208,21 @@ public class PdfTools {
             // Conditional visibility, keyed by the *parent* whose value drives it. Built before
             // any field so a parent's validate action can carry its children's logic in the one
             // action slot it has.
-            Map<String, String> showHideByParent = visibilityScripts(specs);
+            Map<String, List<FormFieldSpec>> childrenByParent = conditionalChildren(specs);
 
+            // In the client's order, which is the tab order: widgets are added to each page's
+            // annotations as they are built, and readers tab through them in that order. Radio
+            // groups used to be built after everything else, so they were always tabbed last.
             int auto = 0;
-            for (FormFieldSpec f : singles) {
+            for (FormFieldSpec f : specs) {
+                if ("radio".equalsIgnoreCase(f.getType())) {
+                    String group = safeName(f.getName(), "radio");
+                    if (builtGroups.add(group)) {
+                        buildRadioGroup(doc, acro, group, radioGroups.get(group),
+                                childrenByParent.get(group), takenNames);
+                    }
+                    continue;
+                }
                 String type = f.getType() == null ? "text" : f.getType().toLowerCase();
                 // An unrecognised type used to fall through to the text branch, so a typo'd
                 // "combobox" shipped as a text box while the editor showed a dropdown.
@@ -2212,14 +2231,14 @@ public class PdfTools {
                             + "'. Accepted types: "
                             + String.join(", ", new TreeSet<>(FormFieldSpec.TYPES)) + ".");
                 }
-                String name = safeName(f.getName(), type + "_" + (auto++));
+                String name = claimName(safeName(f.getName(), type + "_" + (auto++)), takenNames);
                 PDPage page = doc.getPage(clampPage(f.getPage(), doc));
                 PDRectangle rect = toRect(f, page);
 
                 switch (type) {
                     case "checkbox": {
                         PDCheckBox cb = new PDCheckBox(acro);
-                        cb.setPartialName(name);
+                        setFieldName(cb, name);
                         acro.getFields().add(cb);
                         placeWidget(cb, page, rect, f);
                         applyCommonTraits(cb, f);
@@ -2230,14 +2249,18 @@ public class PdfTools {
                         String onState = safeName(f.getExportValue(), "Yes")
                                 .replaceAll("[^A-Za-z0-9_]", "_");
                         // Build real On/Off appearance streams so the box renders and toggles.
-                        buildToggleAppearance(doc, cb.getWidgets().get(0), onState, false, on);
+                        buildToggleAppearance(doc, cb.getWidgets().get(0), onState, false, on, f);
                         cb.getCOSObject().setName(COSName.V, on ? onState : "Off");
                         cb.getCOSObject().setName(COSName.getPDFName("DV"), on ? onState : "Off");
+                        // A toggle has no validate event, so the fields it shows or hides were
+                        // never updated when it was clicked.
+                        addMouseUpScript(doc, cb.getWidgets().get(0),
+                                toggleShowHide(name, childrenByParent.get(name)));
                         break;
                     }
                     case "dropdown": {
                         PDComboBox combo = new PDComboBox(acro);
-                        combo.setPartialName(name);
+                        setFieldName(combo, name);
                         acro.getFields().add(combo);
                         setChoiceOptions(combo, f);
                         // The Edit flag: a combo the filler may type into instead of being held
@@ -2249,22 +2272,23 @@ public class PdfTools {
                         applyVariableTextTraits(combo, f, fonts);
                         applyCommonTraits(combo, f);
                         setChoiceValue(combo, f, name, rejectedValues);
-                        applyFieldActions(doc, combo, f, showHideByParent.get(name));
+                        applyFieldActions(doc, combo, f, showHide(childrenByParent.get(name), "event.value"));
                         if (f.getCalculation() != null) calculationOrder.add(combo);
                         break;
                     }
                     case "pushbutton": {
                         PDPushButton button = new PDPushButton(acro);
-                        button.setPartialName(name);
+                        setFieldName(button, name);
                         acro.getFields().add(button);
                         placeWidget(button, page, rect, f);
                         applyCommonTraits(button, f);
                         applyButtonAction(doc, button, f);
+                        buildButtonAppearance(doc, button.getWidgets().get(0), f);
                         break;
                     }
                     case "signature": {
                         PDSignatureField sig = new PDSignatureField(acro);
-                        sig.setPartialName(name);
+                        setFieldName(sig, name);
                         acro.getFields().add(sig);
                         placeWidget(sig, page, rect, f);
                         applyCommonTraits(sig, f);
@@ -2272,7 +2296,7 @@ public class PdfTools {
                     }
                     case "listbox": {
                         PDListBox list = new PDListBox(acro);
-                        list.setPartialName(name);
+                        setFieldName(list, name);
                         acro.getFields().add(list);
                         setChoiceOptions(list, f);
                         list.setMultiSelect(Boolean.TRUE.equals(f.getMultiSelect()));
@@ -2282,13 +2306,13 @@ public class PdfTools {
                         applyVariableTextTraits(list, f, fonts);
                         applyCommonTraits(list, f);
                         setChoiceValue(list, f, name, rejectedValues);
-                        applyFieldActions(doc, list, f, showHideByParent.get(name));
+                        applyFieldActions(doc, list, f, showHide(childrenByParent.get(name), "event.value"));
                         if (f.getCalculation() != null) calculationOrder.add(list);
                         break;
                     }
                     default: { // text, multiline, date, number, email, phone
                         PDTextField tf = new PDTextField(acro);
-                        tf.setPartialName(name);
+                        setFieldName(tf, name);
                         acro.getFields().add(tf);
                         if ("multiline".equals(type)) tf.setMultiline(true);
                         if (Boolean.TRUE.equals(f.getPassword())) tf.setPassword(true);
@@ -2308,63 +2332,17 @@ public class PdfTools {
                                 rejectedValues.add(name);
                             }
                         }
-                        applyFieldActions(doc, tf, f, showHideByParent.get(name));
+                        applyFieldActions(doc, tf, f, showHide(childrenByParent.get(name), "event.value"));
                         if (f.getCalculation() != null) calculationOrder.add(tf);
                     }
                 }
                 drawFieldLabel(doc, f, page, rect);
             }
 
-            for (Map.Entry<String, List<FormFieldSpec>> e : radioGroups.entrySet()) {
-                PDRadioButton radio = new PDRadioButton(acro);
-                radio.setPartialName(e.getKey());
-                acro.getFields().add(radio);
-
-                List<PDAnnotationWidget> widgets = new ArrayList<>();
-                List<String> exports = new ArrayList<>();
-                // On-states have to be distinct within the group: two kids sharing one means
-                // selecting either selects both.
-                Set<String> takenStates = new LinkedHashSet<>();
-                String selected = "Off";
-                int idx = 0;
-                for (FormFieldSpec f : e.getValue()) {
-                    PDPage page = doc.getPage(clampPage(f.getPage(), doc));
-                    String onState = uniqueOnState(
-                            safeName(f.getExportValue(), "opt" + idx), "opt" + idx, takenStates);
-                    boolean on = Boolean.TRUE.equals(f.getChecked());
-                    if (on) selected = onState;
-
-                    PDAnnotationWidget w = new PDAnnotationWidget();
-                    w.setRectangle(toRect(f, page));
-                    w.setPage(page);
-                    w.setPrinted(true);
-                    w.getCOSObject().setItem(COSName.PARENT, radio.getCOSObject());
-                    page.getAnnotations().add(w);
-                    buildToggleAppearance(doc, w, onState, true, on);
-                    // Per option, not per group: "Savings" belongs beside its own circle.
-                    drawFieldLabel(doc, f, page, w.getRectangle());
-
-                    widgets.add(w);
-                    exports.add(onState);
-                    idx++;
-                }
-                // Traits come from the first option — they describe the question, not the
-                // individual circle, and were never applied to a radio group at all.
-                applyCommonTraits(radio, e.getValue().get(0));
-                if (Boolean.TRUE.equals(e.getValue().get(0).getRadiosInUnison())) {
-                    radio.setRadiosInUnison(true);
-                }
-                radio.setWidgets(widgets);
-                radio.setExportValues(exports);
-                radio.getCOSObject().setName(COSName.V, selected);
-                // /DV too, so a reader's "Reset form" returns to the author's choice.
-                radio.getCOSObject().setName(COSName.getPDFName("DV"), selected);
-            }
-
             // /CO. A reader evaluates calculations in this order, so a total that depends on a
             // subtotal has to come after it. The list was declared and never populated, so the
             // key was absent and the order was whatever the reader picked.
-            if (!calculationOrder.isEmpty()) acro.setCalcOrder(calculationOrder);
+            if (!calculationOrder.isEmpty()) acro.setCalcOrder(dependencyOrder(calculationOrder, specs));
 
             addInitialVisibilityScript(doc, specs);
 
@@ -2379,6 +2357,183 @@ public class PdfTools {
             doc.save(baos, CompressParameters.NO_COMPRESSION);
             return baos.toByteArray();
         }
+    }
+
+    /**
+     * Builds one radio group from its options, in the order given.
+     *
+     * <p>Field-level traits (required, read-only, tooltip, no-export, in-unison) describe the
+     * question rather than one circle, so they are taken from every option: they used to come
+     * from the first alone, and setting them on any other option did nothing.
+     */
+    private static void buildRadioGroup(PDDocument doc, PDAcroForm acro, String groupName,
+                                        List<FormFieldSpec> options, List<FormFieldSpec> children,
+                                        Set<String> takenNames) throws IOException {
+        PDRadioButton radio = new PDRadioButton(acro);
+        setFieldName(radio, claimName(groupName, takenNames));
+        acro.getFields().add(radio);
+
+        List<PDAnnotationWidget> widgets = new ArrayList<>();
+        List<String> exports = new ArrayList<>();
+        // On-states have to be distinct within the group: two kids sharing one means
+        // selecting either selects both.
+        Set<String> takenStates = new LinkedHashSet<>();
+        String selected = "Off";
+        String showHide = toggleShowHide(groupName, children);
+        int idx = 0;
+        for (FormFieldSpec f : options) {
+            PDPage page = doc.getPage(clampPage(f.getPage(), doc));
+            String onState = uniqueOnState(
+                    safeName(f.getExportValue(), "opt" + idx), "opt" + idx, takenStates);
+            // One value per group: only the first option marked as the default is selected,
+            // where every marked option used to show a dot while the value named the last.
+            boolean on = Boolean.TRUE.equals(f.getChecked()) && "Off".equals(selected);
+            if (on) selected = onState;
+
+            PDAnnotationWidget w = new PDAnnotationWidget();
+            w.setRectangle(toRect(f, page));
+            w.setPage(page);
+            applyWidgetVisibility(w, f);
+            w.getCOSObject().setItem(COSName.PARENT, radio.getCOSObject());
+            page.getAnnotations().add(w);
+            buildToggleAppearance(doc, w, onState, true, on, f);
+            addMouseUpScript(doc, w, showHide);
+            // Per option, not per group: "Savings" belongs beside its own circle.
+            drawFieldLabel(doc, f, page, w.getRectangle());
+
+            widgets.add(w);
+            exports.add(onState);
+            idx++;
+        }
+        // Reversed so the first option's tooltip wins; the flags only ever switch on.
+        for (int i = options.size() - 1; i >= 0; i--) applyCommonTraits(radio, options.get(i));
+        if (options.stream().anyMatch(o -> Boolean.TRUE.equals(o.getRadiosInUnison()))) {
+            radio.setRadiosInUnison(true);
+        }
+        radio.setWidgets(widgets);
+        radio.setExportValues(exports);
+        radio.getCOSObject().setName(COSName.V, selected);
+        // /DV too, so a reader's "Reset form" returns to the author's choice.
+        radio.getCOSObject().setName(COSName.getPDFName("DV"), selected);
+    }
+
+    /** Reserves [name] for a new root field, refusing one the document already uses. */
+    private static String claimName(String name, Set<String> taken) {
+        if (!taken.add(name)) {
+            throw ApiException.badRequest("This PDF already has a field named '" + name
+                    + "'. Rename the new field.");
+        }
+        return name;
+    }
+
+    /** Sets a field's name, reporting the one PDF naming rule as a client error. */
+    private static void setFieldName(PDField field, String name) {
+        try {
+            field.setPartialName(name);
+        } catch (IllegalArgumentException periodInName) {
+            throw ApiException.badRequest("Field names cannot contain a period: '" + name + "'.");
+        }
+    }
+
+    /**
+     * Orders calculated fields so each comes after every calculated field it reads.
+     *
+     * <p>/CO used to follow placement order, so a total placed above its subtotal computed
+     * from the subtotal's previous value. Cycles keep their placement order.
+     */
+    private static List<PDField> dependencyOrder(List<PDField> calculated, List<FormFieldSpec> specs) {
+        Map<String, PDField> byName = new LinkedHashMap<>();
+        for (PDField field : calculated) byName.put(field.getPartialName(), field);
+        Map<String, List<String>> inputs = new HashMap<>();
+        for (FormFieldSpec f : specs) {
+            if (f.getCalculation() == null || f.getCalculation().getFields() == null) continue;
+            inputs.put(safeName(f.getName(), ""), f.getCalculation().getFields());
+        }
+        List<PDField> ordered = new ArrayList<>();
+        Set<String> visited = new HashSet<>();
+        Set<String> inProgress = new HashSet<>();
+        for (String name : byName.keySet()) {
+            visitCalculation(name, byName, inputs, visited, inProgress, ordered);
+        }
+        return ordered;
+    }
+
+    private static void visitCalculation(String name, Map<String, PDField> byName,
+                                         Map<String, List<String>> inputs, Set<String> visited,
+                                         Set<String> inProgress, List<PDField> ordered) {
+        if (visited.contains(name) || !inProgress.add(name)) return;
+        for (String input : inputs.getOrDefault(name, List.of())) {
+            if (byName.containsKey(input)) visitCalculation(input, byName, inputs, visited, inProgress, ordered);
+        }
+        inProgress.remove(name);
+        visited.add(name);
+        ordered.add(byName.get(name));
+    }
+
+    /** Runs [script] when the widget is clicked, for toggles, which have no validate event. */
+    private static void addMouseUpScript(PDDocument doc, PDAnnotationWidget widget, String script) {
+        if (script == null || script.isBlank()) return;
+        PDAnnotationAdditionalActions actions = new PDAnnotationAdditionalActions();
+        actions.setU(javascript(doc, script));
+        widget.setActions(actions);
+    }
+
+    /** The show/hide script for a toggle named [name], read from the field's current value. */
+    private static String toggleShowHide(String name, List<FormFieldSpec> children) {
+        return showHide(children, "this.getField(\"" + jsString(name) + "\").value");
+    }
+
+    /**
+     * A face for a push button: fill, border and centred caption.
+     *
+     * <p>Buttons had no appearance stream and relied on the reader synthesising one from /MK,
+     * which many mobile readers do not do, so the button was simply invisible.
+     */
+    private static void buildButtonAppearance(PDDocument doc, PDAnnotationWidget widget, FormFieldSpec f)
+            throws IOException {
+        PDRectangle r = widget.getRectangle();
+        float w = r.getWidth(), h = r.getHeight();
+        float borderWidth = f.getBorderWidth() == null ? 1f : Math.max(0f, f.getBorderWidth());
+        PDAppearanceStream ap = new PDAppearanceStream(doc);
+        PDResources resources = new PDResources();
+        ap.setResources(resources);
+        ap.setBBox(new PDRectangle(w, h));
+        String caption = f.getCaption() == null || f.getCaption().isBlank() ? f.getLabel() : f.getCaption();
+        try (PDPageContentStream cs = new PDPageContentStream(doc, ap)) {
+            if (!"none".equalsIgnoreCase(String.valueOf(f.getBackgroundColor()))) {
+                cs.setNonStrokingColor(rgb(f.getBackgroundColor(), 0.88f));
+                cs.addRect(0, 0, w, h);
+                cs.fill();
+            }
+            if (borderWidth > 0) {
+                cs.setStrokingColor(rgb(f.getBorderColor(), 0.45f));
+                cs.setLineWidth(borderWidth);
+                cs.addRect(borderWidth / 2, borderWidth / 2, w - borderWidth, h - borderWidth);
+                cs.stroke();
+            }
+            if (caption != null && !caption.isBlank()) {
+                PDFont font = FormFonts.isLatin1(caption)
+                        ? new PDType1Font(Standard14Fonts.FontName.HELVETICA)
+                        : FormFonts.loadForPageText(doc);
+                String text = font instanceof PDType1Font ? toWinAnsi(caption) : caption.trim();
+                float size = f.getFontSize() != null && f.getFontSize() > 0
+                        ? f.getFontSize() : Math.min(12f, h * 0.6f);
+                float textWidth = font.getStringWidth(text) / 1000f * size;
+                while (textWidth > w - 4 && size > 4) {
+                    size -= 0.5f;
+                    textWidth = font.getStringWidth(text) / 1000f * size;
+                }
+                cs.beginText();
+                cs.setFont(font, size);
+                cs.setNonStrokingColor(rgb(f.getTextColor(), 0f));
+                cs.newLineAtOffset((w - textWidth) / 2f, (h - size * 0.7f) / 2f);
+                cs.showText(text);
+                cs.endText();
+            }
+        }
+        PDAppearanceDictionary dict = new PDAppearanceDictionary();
+        dict.setNormalAppearance(ap);
+        widget.setAppearance(dict);
     }
 
     /**
@@ -2597,22 +2752,29 @@ public class PdfTools {
      * visibility worked inside the app and was simply absent from the produced PDF, so a form
      * opened in any reader showed every field at once.
      */
-    private static Map<String, String> visibilityScripts(List<FormFieldSpec> specs) {
-        Map<String, StringBuilder> byParent = new LinkedHashMap<>();
+    private static Map<String, List<FormFieldSpec>> conditionalChildren(List<FormFieldSpec> specs) {
+        Map<String, List<FormFieldSpec>> byParent = new LinkedHashMap<>();
         for (FormFieldSpec child : specs) {
             FormFieldSpec.Condition c = child.getCondition();
             if (c == null || c.getParentField() == null || c.getParentField().isBlank()) continue;
             if (child.getName() == null || child.getName().isBlank()) continue;
-            byParent.computeIfAbsent(c.getParentField().trim(), k -> new StringBuilder())
-                    .append(" try { var t = this.getField(\"")
+            byParent.computeIfAbsent(c.getParentField().trim(), k -> new ArrayList<>()).add(child);
+        }
+        return byParent;
+    }
+
+    /** Shows or hides each of [children] by testing [valueExpression], the parent's value. */
+    private static String showHide(List<FormFieldSpec> children, String valueExpression) {
+        if (children == null || children.isEmpty()) return null;
+        StringBuilder script = new StringBuilder();
+        for (FormFieldSpec child : children) {
+            script.append(" try { var t = this.getField(\"")
                     .append(jsString(child.getName().trim()))
                     .append("\"); if (t) t.display = (")
-                    .append(conditionPredicate("event.value", c))
+                    .append(conditionPredicate(valueExpression, child.getCondition()))
                     .append(") ? display.visible : display.hidden; } catch (e) {}");
         }
-        Map<String, String> scripts = new LinkedHashMap<>();
-        byParent.forEach((parent, script) -> scripts.put(parent, script.toString()));
-        return scripts;
+        return script.toString();
     }
 
     /**
@@ -2731,20 +2893,22 @@ public class PdfTools {
      * and took the whole create-form request down with it. Paths also render identically in
      * viewers that substitute fonts.
      */
-    private static void buildToggleAppearance(PDDocument doc, PDAnnotationWidget widget, String onState, boolean radio, boolean on) throws IOException {
+    private static void buildToggleAppearance(PDDocument doc, PDAnnotationWidget widget, String onState,
+                                              boolean radio, boolean on, FormFieldSpec f) throws IOException {
         PDRectangle r = widget.getRectangle();
         float w = r.getWidth(), h = r.getHeight();
+        ToggleStyle style = ToggleStyle.of(f);
 
         // Visible border/box.
         PDBorderStyleDictionary bs = new PDBorderStyleDictionary();
-        bs.setWidth(1);
+        bs.setWidth(style.borderWidth());
         bs.setStyle(PDBorderStyleDictionary.STYLE_SOLID);
         widget.setBorderStyle(bs);
         PDAppearanceCharacteristicsDictionary mk = new PDAppearanceCharacteristicsDictionary(new COSDictionary());
         widget.getCOSObject().setItem(COSName.MK, mk.getCOSObject());
 
-        PDAppearanceStream onAp = buildToggleStream(doc, w, h, radio, true);
-        PDAppearanceStream offAp = buildToggleStream(doc, w, h, radio, false);
+        PDAppearanceStream onAp = buildToggleStream(doc, w, h, radio, true, style);
+        PDAppearanceStream offAp = buildToggleStream(doc, w, h, radio, false, style);
 
         PDAppearanceDictionary ap = new PDAppearanceDictionary();
         COSDictionary normal = new COSDictionary();
@@ -2755,19 +2919,41 @@ public class PdfTools {
         widget.getCOSObject().setName(COSName.AS, on ? onState : "Off");
     }
 
-    private static PDAppearanceStream buildToggleStream(PDDocument doc, float w, float h, boolean radio, boolean drawGlyph) throws IOException {
+    /**
+     * Border and fill of a checkbox or radio. They were hardcoded 1pt black with no fill, while
+     * the editor offered colours for every field.
+     */
+    private record ToggleStyle(float borderWidth, PDColor border, PDColor fill, PDColor glyph) {
+        static ToggleStyle of(FormFieldSpec f) {
+            float width = f == null || f.getBorderWidth() == null ? 1f : Math.max(0f, f.getBorderWidth());
+            String bg = f == null ? null : f.getBackgroundColor();
+            PDColor fill = bg == null || "none".equalsIgnoreCase(bg) ? null : rgb(bg, 1f);
+            return new ToggleStyle(width, rgb(f == null ? null : f.getBorderColor(), 0f), fill,
+                    rgb(f == null ? null : f.getTextColor(), 0f));
+        }
+    }
+
+    private static PDAppearanceStream buildToggleStream(PDDocument doc, float w, float h, boolean radio,
+                                                        boolean drawGlyph, ToggleStyle style) throws IOException {
         PDAppearanceStream ap = new PDAppearanceStream(doc);
         ap.setResources(new PDResources());
         ap.setBBox(new PDRectangle(w, h));
         try (PDPageContentStream cs = new PDPageContentStream(doc, ap)) {
-            cs.setLineWidth(1f);
-            if (radio) {
-                addCircle(cs, w / 2f, h / 2f, Math.min(w, h) / 2f - 0.75f);
-                cs.stroke();
-            } else {
-                cs.addRect(0.75f, 0.75f, w - 1.5f, h - 1.5f);
+            if (style.fill() != null) {
+                cs.setNonStrokingColor(style.fill());
+                if (radio) addCircle(cs, w / 2f, h / 2f, Math.min(w, h) / 2f - 0.75f);
+                else cs.addRect(0.75f, 0.75f, w - 1.5f, h - 1.5f);
+                cs.fill();
+            }
+            if (style.borderWidth() > 0) {
+                cs.setStrokingColor(style.border());
+                cs.setLineWidth(style.borderWidth());
+                if (radio) addCircle(cs, w / 2f, h / 2f, Math.min(w, h) / 2f - 0.75f);
+                else cs.addRect(0.75f, 0.75f, w - 1.5f, h - 1.5f);
                 cs.stroke();
             }
+            cs.setStrokingColor(style.glyph());
+            cs.setNonStrokingColor(style.glyph());
             if (drawGlyph) {
                 final float cx = w / 2f, cy = h / 2f, side = Math.min(w, h);
                 if (radio) {
