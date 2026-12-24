@@ -1019,12 +1019,13 @@ public class PdfTools {
 
     public static byte[] editMetadata(PDDocument document, String title, String author, String subject, String keywords, String creator, String producer) throws IOException {
         PDDocumentInformation info = document.getDocumentInformation();
-        if (title != null) info.setTitle(title);
-        if (author != null) info.setAuthor(author);
-        if (subject != null) info.setSubject(subject);
-        if (keywords != null) info.setKeywords(keywords);
-        if (creator != null) info.setCreator(creator);
-        if (producer != null) info.setProducer(producer);
+        // Null leaves a property as it is; blank removes it, so a field can be cleared.
+        if (title != null) info.setTitle(title.isBlank() ? null : title);
+        if (author != null) info.setAuthor(author.isBlank() ? null : author);
+        if (subject != null) info.setSubject(subject.isBlank() ? null : subject);
+        if (keywords != null) info.setKeywords(keywords.isBlank() ? null : keywords);
+        if (creator != null) info.setCreator(creator.isBlank() ? null : creator);
+        if (producer != null) info.setProducer(producer.isBlank() ? null : producer);
         document.setDocumentInformation(info);
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
