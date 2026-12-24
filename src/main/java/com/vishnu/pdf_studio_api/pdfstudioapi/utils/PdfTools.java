@@ -3360,14 +3360,17 @@ public class PdfTools {
                                 + String.join(", ", rejected) + ".");
                     }
                 }
+                regenerateOrFail(form, filled);
                 // Plus any field the producer left for the reader to draw (NeedAppearances):
-                // turning that flag off would otherwise leave them with nothing to show.
+                // turning that flag off would otherwise leave them with nothing to show. The
+                // user did not fill these, so one PDFBox cannot draw does not fail the request.
                 for (PDField field : form.getFieldTree()) {
                     if (!(field instanceof PDTerminalField) || filled.contains(field)) continue;
                     if (field instanceof PDSignatureField || field instanceof PDPushButton) continue;
-                    if (field.getWidgets().stream().anyMatch(w -> w.getAppearance() == null)) filled.add(field);
+                    if (field.getWidgets().stream().anyMatch(w -> w.getAppearance() == null)) {
+                        regenerateBestEffort(form, field);
+                    }
                 }
-                regenerateOrFail(form, filled);
                 drawSignatures(doc, form, signatures);
                 if (flatten) {
                     stripDataEntryStyling(form);
@@ -3434,12 +3437,24 @@ public class PdfTools {
      * baked in an empty box with a 200.
      */
     private static void regenerateOrFail(PDAcroForm form, List<PDField> fields) {
-        if (fields.isEmpty()) return;
+        for (PDField field : fields) {
+            try {
+                form.refreshAppearances(List.of(field));
+            } catch (Exception e) {
+                throw ApiException.badRequest("The form could not display the value of '"
+                        + field.getFullyQualifiedName() + "' (" + e.getMessage()
+                        + "). Characters outside the form's font are a common cause.");
+            }
+        }
+    }
+
+    /** Rebuilds [field]'s appearance if PDFBox can, leaving it as the producer made it otherwise. */
+    private static void regenerateBestEffort(PDAcroForm form, PDField field) {
         try {
-            form.refreshAppearances(fields);
+            form.refreshAppearances(List.of(field));
         } catch (Exception e) {
-            throw ApiException.badRequest("The form could not display the values entered ("
-                    + e.getMessage() + "). Characters outside the form's font are a common cause.");
+            log.warn("fill-flatten: could not draw unfilled field '{}' ({})",
+                    field.getFullyQualifiedName(), e.getMessage());
         }
     }
 
@@ -3662,22 +3677,28 @@ public class PdfTools {
      * or unticked box is meaningful content in a flattened form rather than fill-time decoration.
      */
     private static void stripDataEntryStyling(PDAcroForm acroForm) {
-        List<PDField> restyled = new ArrayList<>();
         for (PDField field : acroForm.getFieldTree()) {
             // Signatures and buttons keep their own appearance: there is nothing to regenerate
             // a signed signature from, and a button's face is its content.
             if (field instanceof PDCheckBox || field instanceof PDRadioButton
                     || field instanceof PDSignatureField || field instanceof PDPushButton) continue;
-            boolean changed = false;
+            Map<PDAnnotationWidget, COSBase> previous = new LinkedHashMap<>();
             for (PDAnnotationWidget w : field.getWidgets()) {
                 if (!stripDefaultDataEntryStyling(w)) continue;
                 // Force regeneration from the (now unstyled) characteristics.
+                previous.put(w, w.getCOSObject().getDictionaryObject(COSName.AP));
                 w.getCOSObject().removeItem(COSName.AP);
-                changed = true;
             }
-            if (changed) restyled.add(field);
+            if (previous.isEmpty()) continue;
+            try {
+                acroForm.refreshAppearances(List.of(field));
+            } catch (Exception e) {
+                // Grey but legible beats a value flattened into nothing.
+                previous.forEach((w, ap) -> w.getCOSObject().setItem(COSName.AP, ap));
+                log.warn("flatten: kept the styled appearance of '{}' ({})",
+                        field.getFullyQualifiedName(), e.getMessage());
+            }
         }
-        regenerateOrFail(acroForm, restyled);
     }
 
     /**

@@ -184,4 +184,36 @@ class FillFlattenTest {
             Files.deleteIfExists(pdf);
         }
     }
+
+    @Test
+    void anUnfilledFieldThatCannotBeDrawnDoesNotFailTheRequest() throws Exception {
+        // Every field without an appearance was regenerated together, so one third-party field
+        // PDFBox could not draw failed a request that never touched it.
+        Path pdf = Files.createTempFile("fill-unfilled-", ".pdf");
+        try (PDDocument blank = new PDDocument()) {
+            blank.addPage(new PDPage());
+            blank.save(pdf.toFile());
+        }
+        try {
+            Files.write(pdf, PdfTools.createForm(pdf, List.of(field("text", "name", 100), field("text", "note", 140))));
+            try (PDDocument doc = Loader.loadPDF(pdf.toFile())) {
+                org.apache.pdfbox.pdmodel.interactive.form.PDField note =
+                        doc.getDocumentCatalog().getAcroForm().getField("note");
+                // A value the form's Latin font has no glyphs for, left for the reader to draw.
+                note.getCOSObject().setString(org.apache.pdfbox.cos.COSName.V, "\u0928\u092E\u0938\u094D\u0924\u0947");
+                note.getWidgets().get(0).getCOSObject().removeItem(org.apache.pdfbox.cos.COSName.AP);
+                doc.save(pdf.toFile());
+            }
+            byte[] out = assertDoesNotThrow(() -> PdfTools.fillFlatten(pdf, Map.of("name", "Ada"), false));
+            try (PDDocument doc = Loader.loadPDF(out)) {
+                assertEquals("Ada", doc.getDocumentCatalog().getAcroForm().getField("name").getValueAsString());
+            }
+            byte[] flat = assertDoesNotThrow(() -> PdfTools.fillFlatten(pdf, Map.of("name", "Ada"), true));
+            try (PDDocument doc = Loader.loadPDF(flat)) {
+                assertTrue(new org.apache.pdfbox.text.PDFTextStripper().getText(doc).contains("Ada"));
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
 }
