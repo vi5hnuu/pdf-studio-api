@@ -891,4 +891,26 @@ class CreateFormTest {
             Files.deleteIfExists(pdf);
         }
     }
+
+    @Test
+    void addingToAnXfaFormDropsTheXfaSoTheNewFieldsShow() throws Exception {
+        Path pdf = onePagePdf();
+        try {
+            Files.write(pdf, PdfTools.createForm(pdf, List.of(spec("text", "name", 160))));
+            try (PDDocument doc = Loader.loadPDF(pdf.toFile())) {
+                doc.getDocumentCatalog().getAcroForm().getCOSObject()
+                        .setItem(COSName.XFA, new org.apache.pdfbox.cos.COSArray());
+                doc.save(pdf.toFile());
+            }
+            byte[] out = PdfTools.createForm(pdf, List.of(spec("text", "email", 200)));
+            try (PDDocument doc = Loader.loadPDF(out)) {
+                PDAcroForm acro = doc.getDocumentCatalog().getAcroForm();
+                assertFalse(acro.getCOSObject().containsKey(COSName.XFA), "XFA would hide the new field in Acrobat");
+                assertNotNull(acro.getField("name"));
+                assertNotNull(acro.getField("email"));
+            }
+        } finally {
+            Files.deleteIfExists(pdf);
+        }
+    }
 }

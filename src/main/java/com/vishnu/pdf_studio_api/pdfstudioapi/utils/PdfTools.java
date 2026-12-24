@@ -2208,6 +2208,9 @@ public class PdfTools {
             // existing fields as orphan widgets that no reader could fill any more.
             PDAcroForm existing = doc.getDocumentCatalog().getAcroForm();
             PDAcroForm acro = existing != null ? existing : new PDAcroForm(doc);
+            // An XFA form takes precedence in Acrobat, which would then never show the fields
+            // added here.
+            acro.getCOSObject().removeItem(COSName.XFA);
             doc.getDocumentCatalog().setAcroForm(acro);
             Set<String> takenNames = new HashSet<>();
             if (existing != null) {
