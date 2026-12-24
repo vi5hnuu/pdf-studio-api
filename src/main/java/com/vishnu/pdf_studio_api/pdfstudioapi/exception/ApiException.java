@@ -59,6 +59,14 @@ public class ApiException extends RuntimeException {
         return new ApiException(HttpStatus.BAD_REQUEST, "BAD_REQUEST", message);
     }
 
+    /**
+     * The tool would return the input unchanged. An error rather than a 200, because credits are
+     * charged on success, and paying for a copy of one's own file is the worst outcome.
+     */
+    public static ApiException nothingChanged(String message) {
+        return new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "NOTHING_CHANGED", message);
+    }
+
     /** The input exceeds a configured processing limit (page count, file count, size). */
     public static ApiException tooLarge(String message) {
         return new ApiException(HttpStatus.PAYLOAD_TOO_LARGE, "FILE_TOO_LARGE", message);

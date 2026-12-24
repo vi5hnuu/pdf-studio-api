@@ -794,6 +794,9 @@ public class PdfService {
         if (outFileName == null || outFileName.isBlank()) outFileName = "no-blank-pages";
         try (TempFiles.Handle upload = TempFiles.of(file, ".pdf")) {
             var result = PdfTools.removeBlankPagesDetailed(upload.path(), threshold);
+            if (result.removed() == 0) {
+                throw ApiException.nothingChanged("No blank pages were found, so nothing was removed. No credit was used.");
+            }
             byte[] doc = result.document();
             ByteArrayResource baR = new ByteArrayResource(doc);
             HttpHeaders headers = new HttpHeaders();

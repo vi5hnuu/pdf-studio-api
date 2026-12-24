@@ -888,7 +888,9 @@ public class PdfTools {
         if (accessPermission.isOwnerPermission()) {
             document.setAllSecurityToBeRemoved(true);
         } else {
-            throw new Exception("you do not have owner permission to unprotect it.");
+            // A client error, not a 500: the PDF opened with its user password, which allows
+            // reading but not removing the protection.
+            throw ApiException.wrongPassword();
         }
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         document.save(baos, CompressParameters.NO_COMPRESSION);
@@ -1426,6 +1428,11 @@ public class PdfTools {
                             mediaBox.getLowerLeftX() + region.getX(), pdfY, region.getWidth(), region.getHeight());
                 }
                 byPage.computeIfAbsent(region.getPage(), k -> new ArrayList<>()).add(box);
+            }
+            // Every box was off the document: returning the file unchanged charged a credit for
+            // a "redacted" copy that redacted nothing.
+            if (byPage.isEmpty()) {
+                throw ApiException.nothingChanged("None of the redaction boxes are on this document's pages. No credit was used.");
             }
 
             for (Map.Entry<Integer, List<java.awt.geom.Rectangle2D.Float>> entry : byPage.entrySet()) {
